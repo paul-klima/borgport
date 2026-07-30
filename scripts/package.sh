@@ -27,6 +27,7 @@ cp "target/$TARGET/release/borgport" "$DIST/bin/"
 
 echo "==> assembling bundle"
 cp assets/activate.sh "$DIST/"
+chmod +x "$DIST/activate.sh"   # so `./activate.sh` hits the source-me guard
 cp templates/config.toml "$DIST/config/config.toml"
 cp templates/projects.toml "$DIST/config/projects.toml"
 cp README.md "$DIST/"

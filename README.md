@@ -50,10 +50,17 @@ rustup target add x86_64-unknown-linux-musl && sudo apt install musl-tools
 
 ### 2. Unpack onto the (LUKS-unlocked) stick
 
+The tarball's top-level directory is `borgport/`, but the stick-root name is
+arbitrary — `activate.sh` locates itself. To install into a differently named
+root (e.g. `BACKUP/`), strip the leading component:
+
 ```bash
-tar xzf borgport-<version>-x86_64.tgz -C /media/you/STICK/
-# → /media/you/STICK/borgport/   (this directory is the stick root)
+mkdir -p /media/you/STICK/BACKUP
+tar xzf borgport-<version>-x86_64.tgz -C /media/you/STICK/BACKUP --strip-components=1
+# → /media/you/STICK/BACKUP/   (this directory is the stick root)
 ```
+
+Or keep the default name: `tar xzf borgport-<version>-x86_64.tgz -C /media/you/STICK/`.
 
 ### 3. Initialise the stick (once)
 

@@ -6,6 +6,21 @@
 # It locates its own directory as the stick root, puts bin/ on PATH, points
 # borg's state at the stick, and loads shell completion.
 
+# --- refuse to run when executed instead of sourced ----------------------
+# (the PATH/BORG_* exports and completion only affect the *current* shell)
+_bp_executed=0
+if [ -n "${BASH_VERSION:-}" ]; then
+    [ "${BASH_SOURCE[0]}" = "$0" ] && _bp_executed=1
+elif [ -n "${ZSH_VERSION:-}" ]; then
+    case "$ZSH_EVAL_CONTEXT" in *:file*) ;; *) _bp_executed=1 ;; esac
+fi
+if [ "$_bp_executed" = 1 ]; then
+    echo "borgport: activate.sh must be SOURCED, not executed." >&2
+    echo "  run:  source \"$0\"" >&2
+    exit 1
+fi
+unset _bp_executed
+
 # --- locate this script's directory (bash + zsh) --------------------------
 if [ -n "${BASH_SOURCE:-}" ]; then
     _bp_src="${BASH_SOURCE[0]}"
