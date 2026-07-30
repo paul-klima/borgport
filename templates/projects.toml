@@ -1,0 +1,13 @@
+# borgport project registry.
+# Lives on the stick at BACKUP/config/projects.toml.
+# Managed via `borgport new-project` / `edit-project` — edit by hand if needed.
+
+# Example:
+#
+# [projects.projekt-a]
+# status = "active"          # "active" | "archived"
+# exclude = ["*.iso"]        # extends the global default excludes
+#
+#   [projects.projekt-a.hosts]
+#   laptop = "/home/you/dev/a"   # whitelisted host with known path
+#   nas    = ""                   # assigned, path pending (asked on first use)

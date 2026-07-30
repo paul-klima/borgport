@@ -1,0 +1,69 @@
+//! borgport — portable USB-stick backup manager (BorgBackup wrapper).
+//!
+//! Phase 1: full CLI surface, config model, stick-root discovery, working
+//! `doctor`/`status`/`list-projects`/`completion`. Remaining command bodies
+//! are stubbed and fail with a clear "planned for phase N" message.
+
+// Phase 1: config/CLI plumbing exists before all its consumers.
+// Remove once the command bodies are implemented (phase 3+).
+#![allow(dead_code)]
+
+mod cli;
+mod commands;
+mod config;
+mod root;
+mod session;
+mod vault;
+
+use anyhow::Result;
+use clap::{CommandFactory, Parser};
+use cli::{Cli, Command};
+use std::io;
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    dispatch(cli.command)
+}
+
+fn dispatch(command: Command) -> Result<()> {
+    match command {
+        // Wired up in phase 1.
+        Command::Status => commands::status(),
+        Command::ListProjects => commands::list_projects(),
+        Command::Doctor => commands::doctor(),
+        Command::Completion { shell } => {
+            let mut cmd = Cli::command();
+            let name = cmd.get_name().to_string();
+            clap_complete::generate(shell, &mut cmd, name, &mut io::stdout());
+            Ok(())
+        }
+
+        // Phase 2 — vault & session.
+        Command::Init { path } => commands::init(path),
+        Command::Unlock => commands::unlock(),
+        Command::Lock => commands::lock(),
+
+        // Phase 3 — core project/backup/restore.
+        Command::NewProject { .. } => commands::pending("new-project", 3),
+        Command::EditProject { .. } => commands::pending("edit-project", 3),
+        Command::ArchiveProject { .. } => commands::pending("archive-project", 3),
+        Command::Backup { .. } => commands::pending("backup", 3),
+        Command::Restore { .. } => commands::pending("restore", 3),
+        Command::ListVersions { .. } => commands::pending("list-versions", 3),
+        Command::Diff { .. } => commands::pending("diff", 3),
+        Command::Mount { .. } => commands::pending("mount", 3),
+        Command::Umount { .. } => commands::pending("umount", 3),
+        Command::Info { .. } => commands::pending("info", 3),
+        Command::Check { .. } => commands::pending("check", 3),
+
+        // Phase 4 — destructive (behind fresh master-password gate).
+        Command::DeleteProject { .. } => commands::pending("delete-project", 4),
+        Command::Prune { .. } => commands::pending("prune", 4),
+        Command::DeleteVersion { .. } => commands::pending("delete-version", 4),
+        Command::Compact { .. } => commands::pending("compact", 4),
+
+        // Phase 5 — meta backup.
+        Command::ExportMeta { .. } => commands::pending("export-meta", 5),
+        Command::SnapshotMeta => commands::pending("snapshot-meta", 5),
+    }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "borgport"
+version = "0.1.0"
+edition = "2021"
+description = "Portable USB-stick backup manager wrapping BorgBackup"
+publish = false
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+anyhow = "1"
+age = "0.12.1"
+rpassword = "7.5.4"
+
+[profile.release]
+strip = true
+lto = true
+
+[dev-dependencies]
+tempfile = "3.27.0"

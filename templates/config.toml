@@ -1,0 +1,39 @@
+# borgport global configuration.
+# Lives on the stick at BACKUP/config/config.toml.
+
+[settings]
+# How long `unlock` keeps keys cached in tmpfs.
+agent_timeout = "15m"
+
+# Borg cache location: "host" | "stick" | "tmpfs".
+#   stick  — serial access avoids resyncs, portable (default)
+#   host   — ~/.cache/borg, fastest IO, resyncs on host switch
+#   tmpfs  — RAM, host stays clean, rebuilt each session
+cache = "stick"
+
+# Restore-diff tool: "auto" (meld on desktop, else rsync), "meld", "rsync".
+diff_tool = "auto"
+
+# Borg compression. Optional — omit to use the built-in default (zstd,6).
+# compression = "zstd,6"
+
+# Known hosts (hostname -> metadata). `new-project` offers these as a checklist.
+[hosts]
+# laptop = { desc = "work laptop" }
+# nas    = { desc = "home NAS" }
+
+[defaults]
+# Retention default: keep the N most recent versions (per host, per project).
+keep = { last = 30 }
+# Tiered alternative (override per project if preferred):
+# keep = { daily = 7, weekly = 4, monthly = 6 }
+
+# Default exclude patterns (extended per project). Note: .git is NOT excluded.
+exclude = [
+    "node_modules/",
+    ".venv/",
+    "__pycache__/",
+    "target/",
+    "*.tmp",
+    "*.log",
+]
