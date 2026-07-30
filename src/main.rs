@@ -75,10 +75,10 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Check { project } => commands::check(project),
 
         // Phase 4 — destructive (behind fresh master-password gate).
-        Command::DeleteProject { .. } => commands::pending("delete-project", 4),
-        Command::Prune { .. } => commands::pending("prune", 4),
-        Command::DeleteVersion { .. } => commands::pending("delete-version", 4),
-        Command::Compact { .. } => commands::pending("compact", 4),
+        Command::DeleteProject { project } => commands::delete_project(project),
+        Command::Prune { project, all } => commands::prune(project, all),
+        Command::DeleteVersion { project, version } => commands::delete_version(project, version),
+        Command::Compact { project } => commands::compact(project),
 
         // Phase 5 — meta backup.
         Command::ExportMeta { .. } => commands::pending("export-meta", 5),

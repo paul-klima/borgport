@@ -358,6 +358,111 @@ fn restore_abort_leaves_target_untouched() {
 }
 
 #[test]
+fn prune_keeps_last_per_policy() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    f.prepare_backup("proj", "f.txt", "v1");
+    assert!(f.run_in_stick(&["backup", "proj"], None).status.success());
+    assert!(f.run_in_stick(&["backup", "proj"], None).status.success());
+
+    // retention: keep only the newest version
+    std::fs::write(
+        f.root.join("config/config.toml"),
+        "[defaults]\nkeep = { last = 1 }\n",
+    )
+    .unwrap();
+
+    let o = f.run_in_stick_stdin(&["prune", "proj"], Some("pw"), "proj\n");
+    assert!(o.status.success(), "prune failed: {}", stderr(&o));
+
+    let o = f.run_in_stick(&["list-versions", "proj"], None);
+    // header line + exactly one version row
+    assert_eq!(
+        stdout(&o).lines().count(),
+        2,
+        "expected 1 version: {}",
+        stdout(&o)
+    );
+}
+
+#[test]
+fn delete_version_removes_one() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    f.prepare_backup("proj", "f.txt", "v1");
+    assert!(f.run_in_stick(&["backup", "proj"], None).status.success());
+
+    let o = f.run_in_stick_stdin(&["delete-version", "proj", "1"], Some("pw"), "proj\n");
+    assert!(o.status.success(), "delete-version failed: {}", stderr(&o));
+    let o = f.run_in_stick(&["list-versions", "proj"], None);
+    assert_eq!(
+        stdout(&o).lines().count(),
+        2,
+        "expected 1 left: {}",
+        stdout(&o)
+    );
+}
+
+#[test]
+fn delete_project_removes_repo_and_config() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    f.prepare_backup("proj", "f.txt", "v1");
+
+    let o = f.run_in_stick_stdin(&["delete-project", "proj"], Some("pw"), "proj\n");
+    assert!(o.status.success(), "delete-project failed: {}", stderr(&o));
+    assert!(
+        !f.root.join("data/repos/proj").exists(),
+        "repo should be gone"
+    );
+    let cfg = std::fs::read_to_string(f.root.join("config/projects.toml")).unwrap();
+    assert!(
+        !cfg.contains("[projects.proj]"),
+        "config entry should be gone: {cfg}"
+    );
+}
+
+#[test]
+fn compact_succeeds() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    f.prepare_backup("proj", "f.txt", "v1");
+    let o = f.run_in_stick_stdin(&["compact", "proj"], Some("pw"), "proj\n");
+    assert!(o.status.success(), "compact failed: {}", stderr(&o));
+    assert!(stdout(&o).contains("compacted"), "{}", stdout(&o));
+}
+
+#[test]
+fn destructive_wrong_token_aborts() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    f.prepare_backup("proj", "f.txt", "v1");
+
+    let o = f.run_in_stick_stdin(&["delete-project", "proj"], Some("pw"), "WRONG\n");
+    assert!(!o.status.success(), "wrong token must abort");
+    assert!(
+        stderr(&o).contains("confirmation did not match"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(
+        f.root.join("data/repos/proj").exists(),
+        "repo must survive an aborted delete"
+    );
+}
+
+#[test]
+fn destructive_wrong_master_fails() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    f.prepare_backup("proj", "f.txt", "v1");
+
+    let o = f.run_in_stick_stdin(&["delete-project", "proj"], Some("WRONGPW"), "proj\n");
+    assert!(!o.status.success(), "wrong master must abort");
+    assert!(f.root.join("data/repos/proj").exists(), "repo must survive");
+}
+
+#[test]
 fn edit_project_add_remove_host() {
     let f = Fixture::new();
     assert!(f.init("pw").status.success());

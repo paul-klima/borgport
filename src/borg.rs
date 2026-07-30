@@ -187,7 +187,7 @@ impl Borg {
         comment: Option<&str>,
     ) -> Result<()> {
         let archive = format!(
-            "{}::{{hostname}}-{{utcnow:%Y-%m-%dT%H:%M:%S}}",
+            "{}::{{hostname}}-{{utcnow:%Y-%m-%dT%H:%M:%S.%f}}",
             self.repo_str()
         );
         let mut args: Vec<String> =
@@ -221,6 +221,39 @@ impl Borg {
         let spec = format!("{}::{}", self.repo_str(), from);
         let out = run_borg(&self.env, None, &["diff", &spec, to])?;
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Prune archives by a retention policy. `match_host`, when set, limits
+    /// pruning to that host's archives (`sh:<host>-*`), so each host keeps its
+    /// own history. Returns borg's list/stats output.
+    pub fn prune(&self, keep: &[String], match_host: Option<&str>) -> Result<String> {
+        let mut args: Vec<String> = vec!["prune".into(), "--list".into(), "--stats".into()];
+        args.extend(keep.iter().cloned());
+        if let Some(host) = match_host {
+            args.push("--glob-archives".into());
+            args.push(format!("{host}-*"));
+        }
+        args.push(self.repo_str());
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run_borg(&self.env, None, &refs)?;
+        Ok(format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+
+    /// Delete a single archive.
+    pub fn delete_archive(&self, name: &str) -> Result<()> {
+        let spec = format!("{}::{}", self.repo_str(), name);
+        run_borg(&self.env, None, &["delete", &spec])?;
+        Ok(())
+    }
+
+    /// Compact the repository to reclaim freed space.
+    pub fn compact(&self) -> Result<()> {
+        run_borg(&self.env, None, &["compact", &self.repo_str()])?;
+        Ok(())
     }
 
     /// Repository info/stats (`borg info`).

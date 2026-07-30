@@ -78,7 +78,7 @@ pub struct Defaults {
 
 /// Retention policy. `last` keeps the N most recent versions; the tiered
 /// fields mirror borg's keep-daily/weekly/monthly/yearly.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Keep {
     pub last: Option<u32>,
     pub daily: Option<u32>,
@@ -153,6 +153,9 @@ pub struct ProjectConfig {
     /// Per-project exclude patterns, extending the global defaults.
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Per-project retention override; falls back to the global default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<Keep>,
 }
 
 fn default_status() -> String {

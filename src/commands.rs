@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::borg::{self, Borg};
-use crate::config::{GlobalConfig, ProjectConfig, Projects};
+use crate::config::{GlobalConfig, Keep, ProjectConfig, Projects};
 use crate::root::{self, Root, UuidCheck};
 use crate::session;
 use crate::vault::{ProjectSecret, Vault};
@@ -152,6 +152,7 @@ pub fn new_project(name: String, hosts: Vec<String>) -> Result<()> {
             status: "active".to_string(),
             hosts: hostmap,
             exclude: Vec::new(),
+            keep: None,
         },
     );
     projects.save(&root.path)?;
@@ -458,6 +459,112 @@ fn list_projects_at(root: &Path) -> Result<()> {
     Ok(())
 }
 
+// --- phase 4: destructive operations (fresh master pw + typed confirm) --
+
+/// `borgport prune [project] [--all]` — apply retention (per host).
+pub fn prune(project: Option<String>, all: bool) -> Result<()> {
+    let root = root::find()?;
+    let projects = Projects::load(&root.path)?;
+    let (targets, token) = destructive_targets(&projects, project, all)?;
+
+    let (vault, _master) = open_vault_fresh(&root)?;
+    confirm_token(&token)?;
+
+    let cfg = GlobalConfig::load(&root.path)?;
+    let host = hostname();
+    for name in targets {
+        let pcfg = projects.projects.get(&name).expect("target exists");
+        let keep = pcfg.keep.as_ref().unwrap_or(&cfg.defaults.keep);
+        let args = keep_args(keep);
+        if args.is_empty() {
+            bail!("no retention policy configured for `{name}` (set [defaults].keep or the project's keep)");
+        }
+        let secret = vault
+            .secrets
+            .get(&name)
+            .with_context(|| format!("no key for `{name}` in the vault"))?;
+        let borg = Borg::open(&root.path, &name, secret, &cfg)?;
+        print!("{}", borg.prune(&args, Some(&host))?);
+        println!("pruned `{name}` (host `{host}`)");
+    }
+    Ok(())
+}
+
+/// `borgport delete-version <project> <version>`.
+pub fn delete_version(project: String, version: String) -> Result<()> {
+    let root = root::find()?;
+    let projects = Projects::load(&root.path)?;
+    if !projects.projects.contains_key(&project) {
+        bail!("unknown project `{project}`");
+    }
+    let (vault, _master) = open_vault_fresh(&root)?;
+    confirm_token(&project)?;
+
+    let cfg = GlobalConfig::load(&root.path)?;
+    let secret = vault
+        .secrets
+        .get(&project)
+        .with_context(|| format!("no key for `{project}` in the vault"))?;
+    let borg = Borg::open(&root.path, &project, secret, &cfg)?;
+    let archives = borg.list()?;
+    let archive = resolve_version(&archives, Some(&version))?;
+    let name = archive.name.clone();
+    borg.delete_archive(&name)?;
+    println!(
+        "deleted `{project}` version `{name}` (run `borgport compact {project}` to reclaim space)"
+    );
+    Ok(())
+}
+
+/// `borgport delete-project <name>` — remove repo, key, and config entry.
+pub fn delete_project(project: String) -> Result<()> {
+    let root = root::find()?;
+    let mut projects = Projects::load(&root.path)?;
+    if !projects.projects.contains_key(&project) {
+        bail!("unknown project `{project}`");
+    }
+    let (mut vault, master) = open_vault_fresh(&root)?;
+    confirm_token(&project)?;
+
+    let repo = root.path.join("data/repos").join(&project);
+    if repo.exists() {
+        fs::remove_dir_all(&repo).with_context(|| format!("removing {}", repo.display()))?;
+    }
+    vault.secrets.remove(&project);
+    vault.save(&root.path.join("data/vault.age"), &master)?;
+    projects.projects.remove(&project);
+    projects.save(&root.path)?;
+
+    // Keep an active session consistent with the mutated vault.
+    if session::load(&root.marker.id)?.is_some() {
+        let ttl = ttl_from_config(&root.path);
+        session::store(&root.marker.id, &vault.to_toml()?, ttl)?;
+    }
+    println!("deleted project `{project}` (repo, key, and config entry)");
+    Ok(())
+}
+
+/// `borgport compact <project>` — reclaim freed space.
+pub fn compact(project: String) -> Result<()> {
+    let root = root::find()?;
+    let projects = Projects::load(&root.path)?;
+    if !projects.projects.contains_key(&project) {
+        bail!("unknown project `{project}`");
+    }
+    let (vault, _master) = open_vault_fresh(&root)?;
+    confirm_token(&project)?;
+
+    let cfg = GlobalConfig::load(&root.path)?;
+    let secret = vault
+        .secrets
+        .get(&project)
+        .with_context(|| format!("no key for `{project}` in the vault"))?;
+    let borg = Borg::open(&root.path, &project, secret, &cfg)?;
+    borg.compact()?;
+    println!("compacted `{project}`");
+    Ok(())
+}
+
 // --- helpers -----------------------------------------------------------
 
 fn resolve_init_dir(path: Option<String>) -> Result<PathBuf> {
@@ -595,6 +702,72 @@ fn merged_excludes(cfg: &GlobalConfig, project: &ProjectConfig) -> Vec<String> {
     out
 }
 
+/// Targets + confirmation token for a destructive op: a single project (token
+/// = its name) or every project (`--all`, token = "all").
+fn destructive_targets(
+    projects: &Projects,
+    project: Option<String>,
+    all: bool,
+) -> Result<(Vec<String>, String)> {
+    if all {
+        if project.is_some() {
+            bail!("pass either a project or --all, not both");
+        }
+        let names: Vec<String> = projects.projects.keys().cloned().collect();
+        if names.is_empty() {
+            bail!("no projects");
+        }
+        Ok((names, "all".to_string()))
+    } else {
+        let name = project.context("specify a project, or use --all")?;
+        if !projects.projects.contains_key(&name) {
+            bail!("unknown project `{name}`");
+        }
+        Ok((vec![name.clone()], name))
+    }
+}
+
+/// Re-open the vault with a freshly entered master password (destructive ops
+/// ignore the session cache — knowing the master password is the gate).
+fn open_vault_fresh(root: &Root) -> Result<(Vault, String)> {
+    let master = read_master(false)?;
+    let vault = Vault::open(&root.path.join("data/vault.age"), &master)?;
+    Ok((vault, master))
+}
+
+/// Require the user to type `token` exactly (anti-fat-finger for destructive
+/// operations).
+fn confirm_token(token: &str) -> Result<()> {
+    use std::io::Write;
+    print!("type `{token}` to confirm: ");
+    std::io::stdout().flush().ok();
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .context("reading confirmation")?;
+    if line.trim() != token {
+        bail!("confirmation did not match `{token}`; aborted");
+    }
+    Ok(())
+}
+
+/// Translate a retention policy into borg `--keep-*` arguments.
+fn keep_args(keep: &Keep) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut push = |flag: &str, value: Option<u32>| {
+        if let Some(n) = value {
+            args.push(flag.to_string());
+            args.push(n.to_string());
+        }
+    };
+    push("--keep-last", keep.last);
+    push("--keep-daily", keep.daily);
+    push("--keep-weekly", keep.weekly);
+    push("--keep-monthly", keep.monthly);
+    push("--keep-yearly", keep.yearly);
+    args
+}
+
 /// Resolve a version reference against the archive list (oldest first):
 /// `latest`/none → newest; a 1-based index (as shown by list-versions); or an
 /// exact archive name.
@@ -687,4 +860,68 @@ fn print_tool(name: &str) {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_else(|| "(not found)".to_string());
     println!("{name}: {version}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::borg::Archive;
+
+    fn archives(names: &[&str]) -> Vec<Archive> {
+        names
+            .iter()
+            .map(|n| Archive {
+                name: n.to_string(),
+                start: String::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn resolve_version_latest_index_name() {
+        let a = archives(&["h-1", "h-2", "h-3"]);
+        assert_eq!(resolve_version(&a, None).unwrap().name, "h-3");
+        assert_eq!(resolve_version(&a, Some("latest")).unwrap().name, "h-3");
+        assert_eq!(resolve_version(&a, Some("1")).unwrap().name, "h-1");
+        assert_eq!(resolve_version(&a, Some("h-2")).unwrap().name, "h-2");
+        assert!(resolve_version(&a, Some("9")).is_err());
+        assert!(resolve_version(&a, Some("nope")).is_err());
+        assert!(resolve_version(&[], Some("latest")).is_err());
+    }
+
+    #[test]
+    fn keep_args_builds_flags() {
+        let k = Keep {
+            last: Some(30),
+            ..Default::default()
+        };
+        assert_eq!(
+            keep_args(&k),
+            vec!["--keep-last".to_string(), "30".to_string()]
+        );
+        let k = Keep {
+            daily: Some(7),
+            weekly: Some(4),
+            ..Default::default()
+        };
+        assert_eq!(
+            keep_args(&k),
+            vec![
+                "--keep-daily".to_string(),
+                "7".to_string(),
+                "--keep-weekly".to_string(),
+                "4".to_string()
+            ]
+        );
+        assert!(keep_args(&Keep::default()).is_empty());
+    }
+
+    #[test]
+    fn validate_project_name_rules() {
+        assert!(validate_project_name("ok_name-1.2").is_ok());
+        assert!(validate_project_name("../evil").is_err());
+        assert!(validate_project_name(".hidden").is_err());
+        assert!(validate_project_name("").is_err());
+        assert!(validate_project_name("a/b").is_err());
+    }
 }
