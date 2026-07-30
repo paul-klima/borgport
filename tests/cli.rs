@@ -4,7 +4,7 @@
 //! are cleaned up with the temp dir.
 
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 const BIN: &str = env!("CARGO_BIN_EXE_borgport");
 
@@ -60,12 +60,47 @@ impl Fixture {
         c.output().unwrap()
     }
 
+    /// Run a stick command feeding `input` to stdin (for confirmations).
+    fn run_in_stick_stdin(&self, args: &[&str], master: Option<&str>, input: &str) -> Output {
+        use std::io::Write;
+        let mut c = self.cmd(args);
+        c.env("BORGPORT_ROOT", &self.root);
+        if let Some(m) = master {
+            c.env("BORGPORT_MASTER", m);
+        }
+        c.stdin(Stdio::piped());
+        c.stdout(Stdio::piped());
+        c.stderr(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
     /// Create a source directory with one file, return its path as a string.
     fn source_with_file(&self, dir: &str, file: &str, content: &str) -> String {
         let d = self._dir.path().join(dir);
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join(file), content).unwrap();
         d.to_string_lossy().into_owned()
+    }
+
+    /// init is assumed done: create a project from a fresh source dir + back up.
+    fn prepare_backup(&self, name: &str, file: &str, content: &str) {
+        let src = self.source_with_file(&format!("{name}_src"), file, content);
+        let host = hostname();
+        assert!(self
+            .run_in_stick(
+                &["new-project", name, "--host", &format!("{host}={src}")],
+                Some("pw"),
+            )
+            .status
+            .success());
+        assert!(self.run_in_stick(&["backup", name], None).status.success());
     }
 }
 
@@ -261,5 +296,92 @@ fn new_project_rejects_bad_name() {
         stderr(&o).contains("invalid project name"),
         "{}",
         stderr(&o)
+    );
+}
+
+#[test]
+fn restore_transfer_to_new_target() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    f.prepare_backup("proj", "hello.txt", "hello world");
+
+    // Restore to a different path than the source (transfer semantics).
+    let target = f._dir.path().join("restored");
+    let o = f.run_in_stick(
+        &[
+            "restore",
+            "proj",
+            "--target",
+            target.to_str().unwrap(),
+            "--force",
+        ],
+        None,
+    );
+    assert!(o.status.success(), "restore failed: {}", stderr(&o));
+    let got = std::fs::read_to_string(target.join("hello.txt")).unwrap();
+    assert_eq!(got, "hello world");
+}
+
+#[test]
+fn restore_abort_leaves_target_untouched() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    f.prepare_backup("proj", "hello.txt", "NEW content");
+
+    let target = f._dir.path().join("dest");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("hello.txt"), "OLD content").unwrap();
+
+    // builtin diff, answer "n" -> abort, nothing changed.
+    let o = f.run_in_stick_stdin(
+        &[
+            "restore",
+            "proj",
+            "--target",
+            target.to_str().unwrap(),
+            "--tool",
+            "builtin",
+        ],
+        None,
+        "n\n",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).contains("aborted"), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("hello.txt"),
+        "diff should list the file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(target.join("hello.txt")).unwrap(),
+        "OLD content"
+    );
+}
+
+#[test]
+fn restore_mirror_deletes_extraneous() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    f.prepare_backup("proj", "keep.txt", "keep");
+
+    let target = f._dir.path().join("dest2");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("extra.txt"), "remove me").unwrap();
+
+    let o = f.run_in_stick(
+        &[
+            "restore",
+            "proj",
+            "--target",
+            target.to_str().unwrap(),
+            "--force",
+            "--mirror",
+        ],
+        None,
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(target.join("keep.txt").exists());
+    assert!(
+        !target.join("extra.txt").exists(),
+        "mirror should delete extraneous files"
     );
 }

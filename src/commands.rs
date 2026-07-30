@@ -209,6 +209,92 @@ pub fn backup(
     Ok(())
 }
 
+/// `borgport restore <project> [version] ...`.
+#[allow(clippy::too_many_arguments)]
+pub fn restore(
+    project: String,
+    version: Option<String>,
+    target: Option<String>,
+    tool: Option<String>,
+    force: bool,
+    mirror: bool,
+) -> Result<()> {
+    let root = root::find()?;
+    let vault = require_session(&root)?;
+    let cfg = GlobalConfig::load(&root.path)?;
+    let projects = Projects::load(&root.path)?;
+    let host = hostname();
+
+    let pcfg = projects
+        .projects
+        .get(&project)
+        .with_context(|| format!("unknown project `{project}`"))?;
+    let dest = match target {
+        Some(t) => t,
+        None => pcfg
+            .path_on(&host)
+            .with_context(|| {
+                format!("`{project}` has no path on host `{host}` (use --target or edit-project)")
+            })?
+            .to_string(),
+    };
+
+    let secret = vault
+        .secrets
+        .get(&project)
+        .with_context(|| format!("no key for `{project}` in the vault"))?;
+    let borg = Borg::open(&root.path, &project, secret, &cfg)?;
+    let archives = borg.list()?;
+    let archive = resolve_version(&archives, version.as_deref())?;
+
+    // Extract into a tmpfs staging tree (archives store paths relative to the
+    // source, so staging becomes the content root directly).
+    let staging = session::runtime_dir().join(format!("restore-{project}"));
+    let _ = fs::remove_dir_all(&staging);
+    borg.extract(&archive.name, &staging)?;
+
+    let dest_path = Path::new(&dest);
+    if !force {
+        let tool = crate::diff::Tool::parse(
+            tool.as_deref()
+                .or(cfg.settings.diff_tool.as_deref())
+                .unwrap_or("auto"),
+        );
+        crate::diff::preview(tool, dest_path, &staging)?;
+        if !confirm(&format!(
+            "apply restore of `{project}` version `{}` to {dest}?",
+            archive.name
+        ))? {
+            let _ = fs::remove_dir_all(&staging);
+            println!("aborted; nothing changed");
+            return Ok(());
+        }
+    }
+
+    fs::create_dir_all(dest_path).with_context(|| format!("creating {dest}"))?;
+    copy_tree(&staging, dest_path, mirror)?;
+    let _ = fs::remove_dir_all(&staging);
+    println!("restored `{project}` version `{}` to {dest}", archive.name);
+    Ok(())
+}
+
+/// `borgport diff <project> <from> <to>`.
+pub fn diff(project: String, from: String, to: String) -> Result<()> {
+    let root = root::find()?;
+    let vault = require_session(&root)?;
+    let cfg = GlobalConfig::load(&root.path)?;
+    let secret = vault
+        .secrets
+        .get(&project)
+        .with_context(|| format!("no key for `{project}` in the vault"))?;
+    let borg = Borg::open(&root.path, &project, secret, &cfg)?;
+    let archives = borg.list()?;
+    let a = resolve_version(&archives, Some(&from))?;
+    let b = resolve_version(&archives, Some(&to))?;
+    print!("{}", borg.diff(&a.name, &b.name)?);
+    Ok(())
+}
+
 /// `borgport list-versions <project>`.
 pub fn list_versions(project: String) -> Result<()> {
     let root = root::find()?;
@@ -415,6 +501,79 @@ fn merged_excludes(cfg: &GlobalConfig, project: &ProjectConfig) -> Vec<String> {
     let mut out = cfg.defaults.exclude.clone();
     out.extend(project.exclude.iter().cloned());
     out
+}
+
+/// Resolve a version reference against the archive list (oldest first):
+/// `latest`/none → newest; a 1-based index (as shown by list-versions); or an
+/// exact archive name.
+fn resolve_version<'a>(
+    archives: &'a [borg::Archive],
+    spec: Option<&str>,
+) -> Result<&'a borg::Archive> {
+    if archives.is_empty() {
+        bail!("no versions yet — run `borgport backup` first");
+    }
+    match spec {
+        None | Some("latest") => Ok(archives.last().expect("non-empty")),
+        Some(s) => {
+            if let Ok(idx) = s.parse::<usize>() {
+                if idx >= 1 && idx <= archives.len() {
+                    return Ok(&archives[idx - 1]);
+                }
+                bail!("version index {idx} out of range (1..={})", archives.len());
+            }
+            archives
+                .iter()
+                .find(|a| a.name == s)
+                .with_context(|| format!("no version `{s}`"))
+        }
+    }
+}
+
+/// Interactive y/N confirmation on stdin.
+fn confirm(prompt: &str) -> Result<bool> {
+    use std::io::Write;
+    print!("{prompt} [y/N] ");
+    std::io::stdout().flush().ok();
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .context("reading confirmation")?;
+    Ok(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+/// Recursively copy `src` into `dst`. With `mirror`, first delete entries in
+/// `dst` that are absent from `src` (at every level).
+fn copy_tree(src: &Path, dst: &Path, mirror: bool) -> Result<()> {
+    fs::create_dir_all(dst).with_context(|| format!("creating {}", dst.display()))?;
+    if mirror {
+        for entry in fs::read_dir(dst)? {
+            let entry = entry?;
+            if !src.join(entry.file_name()).exists() {
+                let p = entry.path();
+                if entry.file_type()?.is_dir() {
+                    fs::remove_dir_all(&p)?;
+                } else {
+                    fs::remove_file(&p)?;
+                }
+            }
+        }
+    }
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&from, &to, mirror)?;
+        } else {
+            fs::copy(&from, &to)
+                .with_context(|| format!("copying {} -> {}", from.display(), to.display()))?;
+        }
+    }
+    Ok(())
 }
 
 fn human_secs(secs: u64) -> String {

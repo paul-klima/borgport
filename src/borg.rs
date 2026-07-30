@@ -94,9 +94,12 @@ fn borg_env(
     env
 }
 
-fn run_borg(env: &[(String, String)], args: &[&str]) -> Result<Output> {
+fn run_borg(env: &[(String, String)], cwd: Option<&Path>, args: &[&str]) -> Result<Output> {
     let mut cmd = Command::new("borg");
     cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -135,6 +138,7 @@ pub fn init_repo(
     let env = borg_env(root, cfg, passphrase, &keyfile);
     run_borg(
         &env,
+        None,
         &["init", "-e", "keyfile-blake2", &repo.display().to_string()],
     )?;
 
@@ -171,6 +175,10 @@ impl Borg {
     }
 
     /// Create an archive named `{hostname}-{utc}` from `source`.
+    ///
+    /// borg runs with `source` as its working directory and archives `.`, so
+    /// stored paths are relative to the source root — making cross-host
+    /// restore/transfer independent of the absolute path on either host.
     pub fn create(
         &self,
         source: &Path,
@@ -193,15 +201,31 @@ impl Borg {
             args.push(c.into());
         }
         args.push(archive);
-        args.push(source.display().to_string());
+        args.push(".".into());
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        run_borg(&self.env, &refs)?;
+        run_borg(&self.env, Some(source), &refs)?;
         Ok(())
+    }
+
+    /// Extract an archive's contents into `into` (which becomes the content
+    /// root, since archives store paths relative to the source).
+    pub fn extract(&self, archive: &str, into: &Path) -> Result<()> {
+        fs::create_dir_all(into).with_context(|| format!("creating {}", into.display()))?;
+        let spec = format!("{}::{}", self.repo_str(), archive);
+        run_borg(&self.env, Some(into), &["extract", &spec])?;
+        Ok(())
+    }
+
+    /// Structural diff between two archives (`borg diff`).
+    pub fn diff(&self, from: &str, to: &str) -> Result<String> {
+        let spec = format!("{}::{}", self.repo_str(), from);
+        let out = run_borg(&self.env, None, &["diff", &spec, to])?;
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
     /// List archives (versions), oldest first.
     pub fn list(&self) -> Result<Vec<Archive>> {
-        let out = run_borg(&self.env, &["list", "--json", &self.repo_str()])?;
+        let out = run_borg(&self.env, None, &["list", "--json", &self.repo_str()])?;
         #[derive(Deserialize)]
         struct ListOut {
             archives: Vec<ArchiveJson>,

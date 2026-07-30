@@ -12,6 +12,7 @@ mod borg;
 mod cli;
 mod commands;
 mod config;
+mod diff;
 mod root;
 mod session;
 mod vault;
@@ -54,9 +55,16 @@ fn dispatch(command: Command) -> Result<()> {
             all,
             message,
         } => commands::backup(project, path, all, message),
-        Command::Restore { .. } => commands::pending("restore", 3),
+        Command::Restore {
+            project,
+            version,
+            target,
+            tool,
+            force,
+            mirror,
+        } => commands::restore(project, version, target, tool, force, mirror),
         Command::ListVersions { project } => commands::list_versions(project),
-        Command::Diff { .. } => commands::pending("diff", 3),
+        Command::Diff { project, from, to } => commands::diff(project, from, to),
         Command::Mount { .. } => commands::pending("mount", 3),
         Command::Umount { .. } => commands::pending("umount", 3),
         Command::Info { .. } => commands::pending("info", 3),

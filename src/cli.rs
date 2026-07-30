@@ -92,11 +92,15 @@ pub enum Command {
         #[arg(long)]
         target: Option<String>,
         /// Diff tool for the preview.
-        #[arg(long, value_name = "meld|rsync")]
+        #[arg(long, value_name = "auto|meld|delta|git|builtin")]
         tool: Option<String>,
         /// Skip the diff preview and confirmation.
         #[arg(long)]
         force: bool,
+        /// Mirror: also delete files in the target that are absent from the
+        /// restored version (default merges, keeping extra files).
+        #[arg(long)]
+        mirror: bool,
     },
     /// List versions (archives) of a project.
     ListVersions {
