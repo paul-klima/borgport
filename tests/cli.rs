@@ -358,6 +358,35 @@ fn restore_abort_leaves_target_untouched() {
 }
 
 #[test]
+fn snapshot_meta_creates_meta_repo() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    let o = f.run_in_stick(&["snapshot-meta"], None);
+    assert!(o.status.success(), "snapshot-meta failed: {}", stderr(&o));
+    assert!(
+        f.root.join("data/repos/_meta").is_dir(),
+        "_meta repo should exist"
+    );
+}
+
+#[test]
+fn export_meta_writes_tarball_with_vault() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    let dest = f._dir.path().join("meta.tar.gz");
+    let o = f.run_in_stick(&["export-meta", dest.to_str().unwrap()], None);
+    assert!(o.status.success(), "export-meta failed: {}", stderr(&o));
+    assert!(dest.exists(), "tarball should exist");
+    let listing = Command::new("tar").arg("tzf").arg(&dest).output().unwrap();
+    let names = String::from_utf8_lossy(&listing.stdout);
+    assert!(
+        names.contains("data/vault.age"),
+        "tar missing vault: {names}"
+    );
+    assert!(names.contains("config"), "tar missing config: {names}");
+}
+
+#[test]
 fn prune_keeps_last_per_policy() {
     let f = Fixture::new();
     assert!(f.init("pw").status.success());

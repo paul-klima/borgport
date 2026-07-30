@@ -83,15 +83,76 @@ fn borg_env(
             "yes".to_string(),
         ),
     ];
-    let cache = match cfg.settings.cache {
-        Cache::Stick => Some(root.join("state/borg-cache")),
-        Cache::Tmpfs => Some(session::runtime_dir().join("borg-cache")),
-        Cache::Host => std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/borg")),
-    };
-    if let Some(dir) = cache {
+    if let Some(dir) = cache_dir(root, cfg) {
         env.push(("BORG_CACHE_DIR".to_string(), dir.display().to_string()));
     }
     env
+}
+
+/// Resolve the borg cache directory per the `cache` setting.
+fn cache_dir(root: &Path, cfg: &GlobalConfig) -> Option<PathBuf> {
+    match cfg.settings.cache {
+        Cache::Stick => Some(root.join("state/borg-cache")),
+        Cache::Tmpfs => Some(session::runtime_dir().join("borg-cache")),
+        Cache::Host => std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/borg")),
+    }
+}
+
+/// Environment for the unencrypted `_meta` repo (no key/passphrase).
+fn meta_env(root: &Path, cfg: &GlobalConfig) -> Vec<(String, String)> {
+    let mut env = vec![
+        (
+            "BORG_BASE_DIR".to_string(),
+            root.join("state/borg-base").display().to_string(),
+        ),
+        (
+            "BORG_SECURITY_DIR".to_string(),
+            root.join("state/borg-security").display().to_string(),
+        ),
+        (
+            "BORG_RELOCATED_REPO_ACCESS_IS_OK".to_string(),
+            "yes".to_string(),
+        ),
+        (
+            "BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK".to_string(),
+            "yes".to_string(),
+        ),
+    ];
+    if let Some(dir) = cache_dir(root, cfg) {
+        env.push(("BORG_CACHE_DIR".to_string(), dir.display().to_string()));
+    }
+    env
+}
+
+/// Snapshot config + binaries into the unencrypted `_meta` repo (created on
+/// first use). Paths are relative to `root`; missing ones are skipped.
+pub fn meta_snapshot(root: &Path, cfg: &GlobalConfig, paths: &[&str]) -> Result<()> {
+    let repo = root.join("data/repos/_meta");
+    let env = meta_env(root, cfg);
+    if !repo.exists() {
+        if let Some(parent) = repo.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        run_borg(
+            &env,
+            None,
+            &["init", "--encryption=none", &repo.display().to_string()],
+        )?;
+    }
+    let existing: Vec<String> = paths
+        .iter()
+        .filter(|p| root.join(p).exists())
+        .map(|p| p.to_string())
+        .collect();
+    if existing.is_empty() {
+        bail!("nothing to snapshot");
+    }
+    let archive = format!("{}::meta-{{utcnow:%Y-%m-%dT%H:%M:%S.%f}}", repo.display());
+    let mut args = vec!["create".to_string(), archive];
+    args.extend(existing);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_borg(&env, Some(root), &refs)?;
+    Ok(())
 }
 
 fn run_borg(env: &[(String, String)], cwd: Option<&Path>, args: &[&str]) -> Result<Output> {

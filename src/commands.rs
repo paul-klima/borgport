@@ -565,6 +565,47 @@ pub fn compact(project: String) -> Result<()> {
     Ok(())
 }
 
+// --- phase 5: meta backup ----------------------------------------------
+
+/// `borgport snapshot-meta` — snapshot config + binaries into `_meta`.
+pub fn snapshot_meta() -> Result<()> {
+    let root = root::find()?;
+    let cfg = GlobalConfig::load(&root.path)?;
+    borg::meta_snapshot(
+        &root.path,
+        &cfg,
+        &["config", "activate.sh", "data/vault.age", "bin"],
+    )?;
+    println!("meta snapshot created (config + vault + activate.sh + bin)");
+    Ok(())
+}
+
+/// `borgport export-meta <dest>` — plain tar.gz of config + vault, for a
+/// bootstrap-safe off-stick copy (no borg needed to restore it).
+pub fn export_meta(dest: String) -> Result<()> {
+    let root = root::find()?;
+    let items: Vec<&str> = ["config", "activate.sh", "data/vault.age"]
+        .into_iter()
+        .filter(|p| root.path.join(p).exists())
+        .collect();
+    if items.is_empty() {
+        bail!("nothing to export");
+    }
+    let status = Command::new("tar")
+        .arg("czf")
+        .arg(&dest)
+        .arg("-C")
+        .arg(&root.path)
+        .args(&items)
+        .status()
+        .context("running tar")?;
+    if !status.success() {
+        bail!("tar failed");
+    }
+    println!("exported meta (config + vault) to {dest}");
+    Ok(())
+}
+
 // --- helpers -----------------------------------------------------------
 
 fn resolve_init_dir(path: Option<String>) -> Result<PathBuf> {

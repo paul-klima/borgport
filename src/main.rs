@@ -81,7 +81,7 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Compact { project } => commands::compact(project),
 
         // Phase 5 — meta backup.
-        Command::ExportMeta { .. } => commands::pending("export-meta", 5),
-        Command::SnapshotMeta => commands::pending("snapshot-meta", 5),
+        Command::ExportMeta { dest } => commands::export_meta(dest),
+        Command::SnapshotMeta => commands::snapshot_meta(),
     }
 }
