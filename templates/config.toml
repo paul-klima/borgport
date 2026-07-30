@@ -11,7 +11,8 @@ agent_timeout = "15m"
 #   tmpfs  — RAM, host stays clean, rebuilt each session
 cache = "stick"
 
-# Restore-diff tool: "auto" (meld on desktop, else rsync), "meld", "rsync".
+# Restore-diff tool: "auto" | "meld" | "delta" | "git" | "builtin".
+#   auto — meld (desktop) → delta → git → builtin, first available wins.
 diff_tool = "auto"
 
 # Borg compression. Optional — omit to use the built-in default (zstd,6).

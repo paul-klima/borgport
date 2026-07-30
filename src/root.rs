@@ -40,7 +40,14 @@ pub enum UuidCheck {
     },
 }
 
+/// Environment override to proceed past a filesystem-UUID mismatch.
+pub const SKIP_UUID_ENV: &str = "BORGPORT_SKIP_UUID_CHECK";
+
 /// Locate and validate the stick root from `$BORGPORT_ROOT`.
+///
+/// Besides checking the marker, this enforces the recorded filesystem UUID: a
+/// `Mismatch` (clone or wrong device) aborts unless `$BORGPORT_SKIP_UUID_CHECK`
+/// is set. `Match`/`Skipped` proceed.
 pub fn find() -> Result<Root> {
     let path = match std::env::var_os("BORGPORT_ROOT") {
         Some(p) => PathBuf::from(p),
@@ -59,14 +66,26 @@ pub fn find() -> Result<Root> {
     })?;
     let marker: Marker = toml::from_str(&raw)
         .with_context(|| format!("invalid marker {}", marker_path.display()))?;
-    Ok(Root { path, marker })
+    let root = Root { path, marker };
+
+    if let UuidCheck::Mismatch { expected, actual } = root.check_uuid() {
+        if std::env::var_os(SKIP_UUID_ENV).is_none() {
+            bail!(
+                "stick UUID mismatch: marker expects {expected}, mounted filesystem is {actual}.\n\
+                 This looks like a clone or the wrong device. If this is intentional, \
+                 re-run with {SKIP_UUID_ENV}=1."
+            );
+        }
+    }
+    Ok(root)
 }
 
 impl Root {
     /// Compare the recorded UUID with the actual filesystem UUID of the mount.
     ///
     /// A `Mismatch` means the stick differs from the one `init` ran on (clone
-    /// or wrong device) — callers require an explicit `yes` before proceeding.
+    /// or wrong device); [`find`] rejects it unless `$BORGPORT_SKIP_UUID_CHECK`
+    /// is set.
     pub fn check_uuid(&self) -> UuidCheck {
         let Some(expected) = self.marker.fs_uuid.as_deref() else {
             return UuidCheck::Skipped;

@@ -1,8 +1,7 @@
 //! borgport — portable USB-stick backup manager (BorgBackup wrapper).
 //!
-//! Phase 1: full CLI surface, config model, stick-root discovery, working
-//! `doctor`/`status`/`list-projects`/`completion`. Remaining command bodies
-//! are stubbed and fail with a clear "planned for phase N" message.
+//! Full CLI surface, config model, and stick-root discovery, dispatching to the
+//! command handlers in [`commands`].
 
 mod borg;
 mod cli;
@@ -19,6 +18,11 @@ use cli::{Cli, Command};
 use std::io;
 
 fn main() -> Result<()> {
+    // Dynamic shell completion: when invoked as a completion request (via the
+    // `COMPLETE` env var wired up by activate.sh), this emits candidates and
+    // exits; otherwise it returns and normal parsing proceeds.
+    clap_complete::CompleteEnv::with_factory(Cli::command).complete();
+
     let cli = Cli::parse();
     dispatch(cli.command)
 }
@@ -42,6 +46,7 @@ fn dispatch(command: Command) -> Result<()> {
         // Phase 2 — vault & session.
         Command::Init { path } => commands::init(path),
         Command::Unlock => commands::unlock(),
+        Command::ChangePassword => commands::change_password(),
         Command::Lock => commands::lock(),
 
         // Phase 3 — core project/backup/restore.

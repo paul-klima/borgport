@@ -1,10 +1,11 @@
-//! Command handlers. Phase 1 wired: doctor/status/list-projects/completion.
-//! Phase 2 wired: init/unlock/lock. The rest are `pending` stubs.
+//! Command handlers: setup/session, projects, backup/restore, maintenance,
+//! destructive ops (behind a fresh master password + typed confirmation), and
+//! meta backup.
 
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -17,11 +18,22 @@ use crate::vault::{ProjectSecret, Vault};
 /// Default session lifetime when config has no `agent_timeout`.
 const DEFAULT_TTL: u64 = 900;
 
-/// Current hostname (Linux), used to key the per-project whitelist.
+/// Current hostname, used to key the per-project whitelist.
+///
+/// Tries several sources so that a single failure doesn't silently collapse to
+/// a shared `"unknown"` key (which would merge two hosts' whitelists/archives):
+/// `/proc/sys/kernel/hostname` → `/etc/hostname` → `$HOSTNAME`.
 pub fn hostname() -> String {
-    fs::read_to_string("/proc/sys/kernel/hostname")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "unknown".to_string())
+    let from_file = |p: &str| {
+        fs::read_to_string(p)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    from_file("/proc/sys/kernel/hostname")
+        .or_else(|| from_file("/etc/hostname"))
+        .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 // --- phase 2: init / unlock / lock -------------------------------------
@@ -58,7 +70,7 @@ pub fn init(path: Option<String>) -> Result<()> {
     let marker_path = root.join(root::MARKER);
     if !marker_path.exists() {
         let marker = root::Marker {
-            id: random_id(),
+            id: random_id()?,
             fs_uuid: root::fs_uuid(&root),
         };
         let text = toml::to_string(&marker).context("serializing marker")?;
@@ -94,6 +106,23 @@ pub fn unlock() -> Result<()> {
     Ok(())
 }
 
+/// `borgport change-password` — re-encrypt the vault under a new master
+/// password. The secrets inside are unchanged, so any active session stays
+/// valid; only the on-disk `vault.age` is rewritten.
+pub fn change_password() -> Result<()> {
+    let root = root::find()?;
+    let vault_path = root.path.join("data/vault.age");
+    let current = read_master(false)?;
+    let vault = Vault::open(&vault_path, &current)?;
+    let new = read_new_master()?;
+    if new == current {
+        bail!("new master password is identical to the current one");
+    }
+    vault.save(&vault_path, &new)?;
+    println!("master password changed (vault re-encrypted)");
+    Ok(())
+}
+
 /// `borgport lock` — wipe the cached session.
 pub fn lock() -> Result<()> {
     let root = root::find()?;
@@ -121,7 +150,7 @@ pub fn new_project(name: String, path: Option<String>, hosts: Vec<String>) -> Re
     let mut vault = Vault::open(&vault_path, &master)?;
 
     // Create the borg repo (keyfile mode); the key comes back for the vault.
-    let passphrase = random_hex(32);
+    let passphrase = random_hex(32)?;
     let keyfile = borg::init_repo(&root.path, &name, &passphrase, &cfg)?;
     vault.secrets.insert(
         name.clone(),
@@ -130,10 +159,16 @@ pub fn new_project(name: String, path: Option<String>, hosts: Vec<String>) -> Re
             keyfile: Some(keyfile),
         },
     );
-    vault.save(&vault_path, &master)?;
+    // If persisting the key fails, don't leave an orphan repo behind (its key
+    // would be lost and a re-run would bail on "repository already exists").
+    if let Err(e) = vault.save(&vault_path, &master) {
+        let _ = fs::remove_dir_all(root.path.join("data/repos").join(&name));
+        return Err(e);
+    }
 
-    // Whitelist from --host flags plus the --path shorthand (current host),
-    // defaulting to the current host with a pending path.
+    // Whitelist from --host flags plus the --path shorthand (current host);
+    // when neither is given, prompt interactively (wizard) or fall back to a
+    // pending path for the current host.
     let here = hostname();
     let mut hostmap: BTreeMap<String, String> = BTreeMap::new();
     for entry in &hosts {
@@ -144,7 +179,10 @@ pub fn new_project(name: String, path: Option<String>, hosts: Vec<String>) -> Re
         hostmap.insert(here.clone(), p.clone());
     }
     if hostmap.is_empty() {
-        hostmap.insert(here.clone(), String::new());
+        let wizard_path = prompt_optional(&format!(
+            "path for `{name}` on this host `{here}` (leave empty to set later): "
+        ))?;
+        hostmap.insert(here.clone(), wizard_path.unwrap_or_default());
     }
     let here_pending = hostmap.get(&here).map(|p| p.is_empty()).unwrap_or(true);
     projects.projects.insert(
@@ -253,9 +291,10 @@ pub fn restore(
     let archives = borg.list()?;
     let archive = resolve_version(&archives, version.as_deref())?;
 
-    // Extract into a tmpfs staging tree (archives store paths relative to the
-    // source, so staging becomes the content root directly).
-    let staging = session::runtime_dir().join(format!("restore-{project}"));
+    // Extract into a staging tree on the stick (archives store paths relative
+    // to the source, so staging becomes the content root directly). Staging on
+    // the stick — not tmpfs — avoids OOM when restoring large projects.
+    let staging = root.path.join("state/restore").join(&project);
     let _ = fs::remove_dir_all(&staging);
     borg.extract(&archive.name, &staging)?;
 
@@ -497,12 +536,20 @@ pub fn prune(project: Option<String>, all: bool) -> Result<()> {
 
     let cfg = GlobalConfig::load(&root.path)?;
     let host = hostname();
+    let single = targets.len() == 1;
     for name in targets {
         let pcfg = projects.projects.get(&name).expect("target exists");
         let keep = pcfg.keep.as_ref().unwrap_or(&cfg.defaults.keep);
         let args = keep_args(keep);
         if args.is_empty() {
-            bail!("no retention policy configured for `{name}` (set [defaults].keep or the project's keep)");
+            // For a single explicit target this is a hard error; under --all we
+            // skip it (with a warning) so one unconfigured project doesn't abort
+            // the whole run after already pruning others.
+            if single {
+                bail!("no retention policy configured for `{name}` (set [defaults].keep or the project's keep)");
+            }
+            eprintln!("skipping `{name}`: no retention policy configured");
+            continue;
         }
         let secret = vault
             .secrets
@@ -675,6 +722,28 @@ fn read_master(confirm: bool) -> Result<String> {
     Ok(pw)
 }
 
+/// Read a *new* master password for `change-password`: `$BORGPORT_NEW_MASTER`
+/// if set (scriptable, distinct from the current-password env var), otherwise
+/// an interactive no-echo prompt with confirmation.
+fn read_new_master() -> Result<String> {
+    if let Ok(pw) = std::env::var("BORGPORT_NEW_MASTER") {
+        if pw.is_empty() {
+            bail!("BORGPORT_NEW_MASTER is empty");
+        }
+        return Ok(pw);
+    }
+    let pw = rpassword::prompt_password("New master password: ").context("reading password")?;
+    let again =
+        rpassword::prompt_password("Confirm new master password: ").context("reading password")?;
+    if pw != again {
+        bail!("passwords do not match");
+    }
+    if pw.is_empty() {
+        bail!("empty master password");
+    }
+    Ok(pw)
+}
+
 fn ttl_from_config(root: &Path) -> u64 {
     GlobalConfig::load(root)
         .ok()
@@ -683,28 +752,35 @@ fn ttl_from_config(root: &Path) -> u64 {
         .unwrap_or(DEFAULT_TTL)
 }
 
-fn random_id() -> String {
+fn random_id() -> Result<String> {
     random_hex(16)
 }
 
 /// `bytes` of cryptographic randomness, hex-encoded (2 chars per byte).
-fn random_hex(bytes: usize) -> String {
+///
+/// Fails loudly rather than returning weak (all-zero) material: this backs the
+/// borg repo passphrase and the stick id, so a silent RNG failure would be a
+/// catastrophic, invisible weakness.
+fn random_hex(bytes: usize) -> Result<String> {
     let mut buf = vec![0u8; bytes];
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut buf);
-    }
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+    let mut f = fs::File::open("/dev/urandom").context("opening /dev/urandom for randomness")?;
+    f.read_exact(&mut buf)
+        .context("reading randomness from /dev/urandom")?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Reject names that could escape the repos directory or confuse borg.
+/// Reject names that could escape the repos directory, confuse borg, or
+/// collide with internal repos. A leading `_` is reserved for internal use
+/// (e.g. the unencrypted `_meta` repo backing `snapshot-meta`).
 fn validate_project_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        && !name.starts_with('.');
+        && !name.starts_with('.')
+        && !name.starts_with('_');
     if !ok {
-        bail!("invalid project name `{name}` (use letters, digits, '.', '_', '-'; no leading dot)");
+        bail!("invalid project name `{name}` (use letters, digits, '.', '_', '-'; no leading '.' or '_')");
     }
     Ok(())
 }
@@ -795,6 +871,13 @@ fn destructive_targets(
 
 /// Re-open the vault with a freshly entered master password (destructive ops
 /// ignore the session cache — knowing the master password is the gate).
+///
+/// Note: in automation `$BORGPORT_MASTER` satisfies this prompt, so under a
+/// scripted environment the effective gate for destructive ops is the env var
+/// plus the typed confirmation token, not an interactive re-auth. That is an
+/// intentional trade-off for cron/scripting; drop `BORGPORT_MASTER` from the
+/// environment if you want destructive ops to always demand an interactive
+/// password.
 fn open_vault_fresh(root: &Root) -> Result<(Vault, String)> {
     let master = read_master(false)?;
     let vault = Vault::open(&root.path.join("data/vault.age"), &master)?;
@@ -861,6 +944,24 @@ fn resolve_version<'a>(
     }
 }
 
+/// Prompt for an optional value on an interactive terminal. Returns `None`
+/// when stdin is not a TTY (scripts/cron) or the user submits an empty line, so
+/// non-interactive callers keep their previous behaviour unchanged.
+fn prompt_optional(prompt: &str) -> Result<Option<String>> {
+    use std::io::Write;
+    if !std::io::stdin().is_terminal() {
+        return Ok(None);
+    }
+    print!("{prompt}");
+    std::io::stdout().flush().ok();
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .context("reading input")?;
+    let trimmed = line.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+}
+
 /// Interactive y/N confirmation on stdin.
 fn confirm(prompt: &str) -> Result<bool> {
     use std::io::Write;
@@ -876,14 +977,24 @@ fn confirm(prompt: &str) -> Result<bool> {
     ))
 }
 
-/// Recursively copy `src` into `dst`. With `mirror`, first delete entries in
-/// `dst` that are absent from `src` (at every level).
+/// Recursively copy `src` into `dst`, preserving symlinks (never dereferenced),
+/// permission bits (via `fs::copy`) and file mtimes. With `mirror`, first delete
+/// entries in `dst` that are absent from `src` (at every level).
+///
+/// `file_type()` from `read_dir` does not follow symlinks, so a symlink is
+/// recreated as a symlink rather than having its target copied — and a dangling
+/// symlink no longer aborts the whole restore. Ownership is not restored (that
+/// needs root and is out of scope for a per-user tool).
 fn copy_tree(src: &Path, dst: &Path, mirror: bool) -> Result<()> {
+    use std::os::unix::fs::symlink;
+
     fs::create_dir_all(dst).with_context(|| format!("creating {}", dst.display()))?;
     if mirror {
         for entry in fs::read_dir(dst)? {
             let entry = entry?;
-            if !src.join(entry.file_name()).exists() {
+            // symlink_metadata avoids following a symlink in `src` when testing
+            // presence (a dangling link still counts as present).
+            if src.join(entry.file_name()).symlink_metadata().is_err() {
                 let p = entry.path();
                 if entry.file_type()?.is_dir() {
                     fs::remove_dir_all(&p)?;
@@ -897,11 +1008,25 @@ fn copy_tree(src: &Path, dst: &Path, mirror: bool) -> Result<()> {
         let entry = entry?;
         let from = entry.path();
         let to = dst.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            let target = fs::read_link(&from)
+                .with_context(|| format!("reading symlink {}", from.display()))?;
+            let _ = fs::remove_file(&to);
+            let _ = fs::remove_dir_all(&to);
+            symlink(&target, &to)
+                .with_context(|| format!("recreating symlink {}", to.display()))?;
+        } else if ft.is_dir() {
             copy_tree(&from, &to, mirror)?;
         } else {
             fs::copy(&from, &to)
                 .with_context(|| format!("copying {} -> {}", from.display(), to.display()))?;
+            // Best-effort mtime preservation (ignore failures on odd filesystems).
+            if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
+                if let Ok(f) = fs::File::options().write(true).open(&to) {
+                    let _ = f.set_modified(mtime);
+                }
+            }
         }
     }
     Ok(())
@@ -989,5 +1114,10 @@ mod tests {
         assert!(validate_project_name(".hidden").is_err());
         assert!(validate_project_name("").is_err());
         assert!(validate_project_name("a/b").is_err());
+        assert!(validate_project_name("_meta").is_err(), "reserved");
+        assert!(
+            validate_project_name("_anything").is_err(),
+            "reserved prefix"
+        );
     }
 }

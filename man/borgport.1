@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH borgport 1  "borgport 0.1.0" 
+.TH borgport 1  "borgport 0.2.0" 
 .SH NAME
 borgport \- Portable USB\-stick backup manager wrapping BorgBackup
 .SH SYNOPSIS
@@ -20,10 +20,13 @@ borgport\-init(1)
 Initialise a fresh stick: structure, config, vault, marker
 .TP
 borgport\-unlock(1)
-Unlock the vault for this session (master password). [phase 2]
+Unlock the vault for this session (master password)
+.TP
+borgport\-change\-password(1)
+Change the vault master password (re\-encrypts the vault)
 .TP
 borgport\-lock(1)
-Lock the session, wiping cached keys. [phase 2]
+Lock the session, wiping cached keys
 .TP
 borgport\-status(1)
 Show stick, session and project status
@@ -38,10 +41,10 @@ borgport\-list\-projects(1)
 List all projects and their availability on the current host
 .TP
 borgport\-archive\-project(1)
-Archive (deactivate) a project; data is kept, drops from \-\-all. [phase 3]
+Archive (deactivate) a project; data is kept, drops from \-\-all
 .TP
 borgport\-delete\-project(1)
-Delete a project\*(Aqs repo and config entry. [DESTRUCTIVE, phase 4]
+Delete a project\*(Aqs repo and config entry. [DESTRUCTIVE]
 .TP
 borgport\-backup(1)
 Back up a project from the current host
@@ -68,19 +71,19 @@ borgport\-check(1)
 Verify repository integrity for a project
 .TP
 borgport\-prune(1)
-Apply retention, pruning old versions (per host). [DESTRUCTIVE, phase 4]
+Apply retention, pruning old versions (per host). [DESTRUCTIVE]
 .TP
 borgport\-delete\-version(1)
-Delete a specific version. [DESTRUCTIVE, phase 4]
+Delete a specific version. [DESTRUCTIVE]
 .TP
 borgport\-compact(1)
-Compact a repository to reclaim freed space. [DESTRUCTIVE, phase 4]
+Compact a repository to reclaim freed space. [DESTRUCTIVE]
 .TP
 borgport\-export\-meta(1)
-Export config + vault as a plain tarball (bootstrap\-safe copy). [phase 5]
+Export config + vault as a plain tarball (bootstrap\-safe copy)
 .TP
 borgport\-snapshot\-meta(1)
-Snapshot config + binaries into the internal _meta repo. [phase 5]
+Snapshot config + binaries into the internal _meta repo
 .TP
 borgport\-doctor(1)
 Show tool versions and environment diagnostics
@@ -94,4 +97,4 @@ Generate the man page (roff) to stdout
 borgport\-help(1)
 Print this message or the help of the given subcommand(s)
 .SH VERSION
-v0.1.0
+v0.2.0

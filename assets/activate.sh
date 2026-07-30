@@ -46,12 +46,14 @@ export BORG_BASE_DIR="$BORGPORT_ROOT/state/borg-base"
 export BORG_SECURITY_DIR="$BORGPORT_ROOT/state/borg-security"
 
 # --- shell completion -----------------------------------------------------
+# Dynamic completion (COMPLETE=… borgport) so that project names are offered
+# live from config/projects.toml — e.g. `borgport edit-project <TAB>`.
 if command -v borgport >/dev/null 2>&1; then
     if [ -n "${ZSH_VERSION:-}" ]; then
         autoload -Uz compinit && compinit -C >/dev/null 2>&1
-        source <(borgport completion zsh) 2>/dev/null
+        source <(COMPLETE=zsh borgport) 2>/dev/null
     elif [ -n "${BASH_VERSION:-}" ]; then
-        source <(borgport completion bash) 2>/dev/null
+        source <(COMPLETE=bash borgport) 2>/dev/null
     fi
 fi
 

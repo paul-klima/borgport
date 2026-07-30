@@ -34,7 +34,7 @@ pub struct Settings {
     /// Where the borg cache lives.
     #[serde(default)]
     pub cache: Cache,
-    /// Diff tool for restore previews: "auto" | "meld" | "rsync".
+    /// Diff tool for restore previews: "auto" | "meld" | "delta" | "git" | "builtin".
     #[serde(default)]
     pub diff_tool: Option<String>,
     /// Borg compression; falls back to [`DEFAULT_COMPRESSION`] when unset.

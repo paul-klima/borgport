@@ -1,10 +1,32 @@
 //! Command-line surface (clap definitions).
 //!
-//! Commands marked `[phase N]` are stubbed in phase 1; those marked
-//! `DESTRUCTIVE` will sit behind a fresh master-password gate (phase 4).
+//! Commands marked `[DESTRUCTIVE]` sit behind a fresh master-password gate plus
+//! a typed confirmation token.
 
 use clap::{Parser, Subcommand};
+use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
 use clap_complete::Shell;
+
+/// Dynamic completion: existing project names, read from
+/// `$BORGPORT_ROOT/config/projects.toml`. Best-effort — returns nothing when
+/// the stick isn't activated or the file can't be read.
+fn project_candidates() -> Vec<CompletionCandidate> {
+    let Some(root) = std::env::var_os("BORGPORT_ROOT") else {
+        return Vec::new();
+    };
+    let path = std::path::Path::new(&root).join("config/projects.toml");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(projects) = toml::from_str::<crate::config::Projects>(&text) else {
+        return Vec::new();
+    };
+    projects
+        .projects
+        .into_keys()
+        .map(CompletionCandidate::new)
+        .collect()
+}
 
 /// borgport — portable, self-contained backup & host-to-host transfer.
 #[derive(Parser)]
@@ -26,9 +48,11 @@ pub enum Command {
         /// Stick path to initialise (default: $BORGPORT_ROOT).
         path: Option<String>,
     },
-    /// Unlock the vault for this session (master password). [phase 2]
+    /// Unlock the vault for this session (master password).
     Unlock,
-    /// Lock the session, wiping cached keys. [phase 2]
+    /// Change the vault master password (re-encrypts the vault).
+    ChangePassword,
+    /// Lock the session, wiping cached keys.
     Lock,
     /// Show stick, session and project status.
     Status,
@@ -50,6 +74,7 @@ pub enum Command {
     /// Edit a project's host→path whitelist.
     EditProject {
         /// Project name.
+        #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: String,
         /// Set this project's path on the current host (shorthand).
         #[arg(long, value_name = "DIR")]
@@ -63,14 +88,16 @@ pub enum Command {
     },
     /// List all projects and their availability on the current host.
     ListProjects,
-    /// Archive (deactivate) a project; data is kept, drops from --all. [phase 3]
+    /// Archive (deactivate) a project; data is kept, drops from --all.
     ArchiveProject {
         /// Project name.
+        #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: String,
     },
-    /// Delete a project's repo and config entry. [DESTRUCTIVE, phase 4]
+    /// Delete a project's repo and config entry. [DESTRUCTIVE]
     DeleteProject {
         /// Project name.
+        #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: String,
     },
 
@@ -78,6 +105,7 @@ pub enum Command {
     /// Back up a project from the current host.
     Backup {
         /// Project name (omit together with --all to back up every project here).
+        #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: Option<String>,
         /// One-off source path override (bypasses the whitelist).
         #[arg(long)]
@@ -92,6 +120,7 @@ pub enum Command {
     /// Restore/transfer a project version to the current host (diff preview first).
     Restore {
         /// Project name.
+        #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: String,
         /// Version: `latest` (default), an index, or the full archive name.
         version: Option<String>,
@@ -112,11 +141,13 @@ pub enum Command {
     /// List versions (archives) of a project.
     ListVersions {
         /// Project name.
+        #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: String,
     },
     /// Diff two versions of a project.
     Diff {
         /// Project name.
+        #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: String,
         /// First version (index or archive name).
         from: String,
@@ -126,6 +157,7 @@ pub enum Command {
     /// Mount a project version as a filesystem (FUSE).
     Mount {
         /// Project name.
+        #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: String,
         /// Version to mount (default: latest).
         version: Option<String>,
@@ -133,6 +165,7 @@ pub enum Command {
     /// Unmount a mounted project.
     Umount {
         /// Project name.
+        #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: String,
     },
 
@@ -140,41 +173,46 @@ pub enum Command {
     /// Show repository info/stats for a project.
     Info {
         /// Project name.
+        #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: String,
     },
     /// Verify repository integrity for a project.
     Check {
         /// Project name.
+        #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: String,
     },
-    /// Apply retention, pruning old versions (per host). [DESTRUCTIVE, phase 4]
+    /// Apply retention, pruning old versions (per host). [DESTRUCTIVE]
     Prune {
         /// Project name (omit with --all to prune every project here).
+        #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: Option<String>,
         /// Prune all projects.
         #[arg(long)]
         all: bool,
     },
-    /// Delete a specific version. [DESTRUCTIVE, phase 4]
+    /// Delete a specific version. [DESTRUCTIVE]
     DeleteVersion {
         /// Project name.
+        #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: String,
         /// Version to delete (index or archive name).
         version: String,
     },
-    /// Compact a repository to reclaim freed space. [DESTRUCTIVE, phase 4]
+    /// Compact a repository to reclaim freed space. [DESTRUCTIVE]
     Compact {
         /// Project name.
+        #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: String,
     },
 
     // --- Meta / tooling ------------------------------------------------
-    /// Export config + vault as a plain tarball (bootstrap-safe copy). [phase 5]
+    /// Export config + vault as a plain tarball (bootstrap-safe copy).
     ExportMeta {
         /// Destination directory or file for the tarball.
         dest: String,
     },
-    /// Snapshot config + binaries into the internal _meta repo. [phase 5]
+    /// Snapshot config + binaries into the internal _meta repo.
     SnapshotMeta,
     /// Show tool versions and environment diagnostics.
     Doctor,

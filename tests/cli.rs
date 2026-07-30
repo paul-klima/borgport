@@ -172,6 +172,30 @@ fn unlock_status_lock_cycle() {
 }
 
 #[test]
+fn change_password_reencrypts_vault() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+
+    // Change master pw -> pw2 (old via BORGPORT_MASTER, new via BORGPORT_NEW_MASTER).
+    let mut c = f.cmd(&["change-password"]);
+    c.env("BORGPORT_ROOT", &f.root);
+    c.env("BORGPORT_MASTER", "pw");
+    c.env("BORGPORT_NEW_MASTER", "pw2");
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "change-password failed: {}", stderr(&o));
+
+    // Old password no longer unlocks; new one does.
+    let o = f.run_in_stick(&["unlock"], Some("pw"));
+    assert!(!o.status.success(), "old password must stop working");
+    let o = f.run_in_stick(&["unlock"], Some("pw2"));
+    assert!(
+        o.status.success(),
+        "new password should unlock: {}",
+        stderr(&o)
+    );
+}
+
+#[test]
 fn unlock_wrong_password_fails() {
     let f = Fixture::new();
     assert!(f.init("right").status.success());
@@ -639,6 +663,56 @@ fn info_and_check_ok() {
     let o = f.run_in_stick(&["check", "proj"], None);
     assert!(o.status.success(), "check failed: {}", stderr(&o));
     assert!(stdout(&o).contains("ok"), "{}", stdout(&o));
+}
+
+#[test]
+fn restore_preserves_symlinks() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+
+    // Source dir with a regular file and a symlink to it.
+    let src = f._dir.path().join("sym_src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("real.txt"), "payload").unwrap();
+    symlink("real.txt", src.join("link.txt")).unwrap();
+    let host = hostname();
+    assert!(f
+        .run_in_stick(
+            &[
+                "new-project",
+                "sym",
+                "--host",
+                &format!("{host}={}", src.to_str().unwrap())
+            ],
+            Some("pw"),
+        )
+        .status
+        .success());
+    assert!(f.run_in_stick(&["backup", "sym"], None).status.success());
+
+    let target = f._dir.path().join("sym_out");
+    let o = f.run_in_stick(
+        &[
+            "restore",
+            "sym",
+            "--target",
+            target.to_str().unwrap(),
+            "--force",
+        ],
+        None,
+    );
+    assert!(o.status.success(), "restore failed: {}", stderr(&o));
+    // The link must come back as a symlink, not a dereferenced copy.
+    let meta = std::fs::symlink_metadata(target.join("link.txt")).unwrap();
+    assert!(
+        meta.file_type().is_symlink(),
+        "link.txt should be restored as a symlink"
+    );
+    assert_eq!(
+        std::fs::read_link(target.join("link.txt")).unwrap(),
+        std::path::Path::new("real.txt")
+    );
 }
 
 #[test]
