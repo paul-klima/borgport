@@ -45,12 +45,13 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Lock => commands::lock(),
 
         // Phase 3 — core project/backup/restore.
-        Command::NewProject { name, host } => commands::new_project(name, host),
+        Command::NewProject { name, path, host } => commands::new_project(name, path, host),
         Command::EditProject {
             project,
+            path,
             add_host,
             remove_host,
-        } => commands::edit_project(project, add_host, remove_host),
+        } => commands::edit_project(project, path, add_host, remove_host),
         Command::ArchiveProject { project } => commands::archive_project(project),
         Command::Backup {
             project,

@@ -38,15 +38,22 @@ pub enum Command {
     NewProject {
         /// Project name (used as repo directory and config key).
         name: String,
+        /// Set this project's path on the current host (shorthand).
+        #[arg(long, value_name = "DIR")]
+        path: Option<String>,
         /// Host mapping HOST=PATH (repeatable). Omit PATH to mark it pending.
-        /// If none given, the current host is added with an empty path.
+        /// If neither --path nor --host is given, the current host is added
+        /// with an empty (pending) path.
         #[arg(long = "host", value_name = "HOST=PATH")]
         host: Vec<String>,
     },
-    /// Edit a project's host→path whitelist. [phase 3]
+    /// Edit a project's host→path whitelist.
     EditProject {
         /// Project name.
         project: String,
+        /// Set this project's path on the current host (shorthand).
+        #[arg(long, value_name = "DIR")]
+        path: Option<String>,
         /// Add/replace a host mapping, e.g. --add-host laptop=/home/me/dev/a.
         #[arg(long = "add-host", value_name = "HOST=PATH")]
         add_host: Vec<String>,

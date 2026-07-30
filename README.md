@@ -97,7 +97,7 @@ and loads shell completion (bash/zsh). To make it automatic, add to your
 borgport unlock
 
 # 2. Create a project and back it up:
-borgport new-project notes --host $(hostname)=/home/you/notes
+borgport new-project notes --path /home/you/notes   # path on THIS host
 borgport backup notes -m "before the big refactor"
 borgport list-versions notes
 
@@ -116,6 +116,14 @@ borgport restore notes --target /home/you/notes     # shows a diff, asks first
 | Meta/tooling | `export-meta` · `snapshot-meta` · `doctor` · `completion` · `man` |
 
 Full reference: `man man/borgport.1` (or `borgport man | man -l -`).
+
+### Projects
+
+- `new-project <name> [--path DIR] [--host H=P ...]` — `--path` sets this
+  project's directory on the **current** host; `--host laptop=/p` maps other
+  hosts (repeatable). With neither, the path is left pending.
+- `edit-project <name> [--path DIR] [--add-host H=P] [--remove-host H]` — set
+  or change host paths later (`--path` = current host).
 
 ### Backup & restore
 

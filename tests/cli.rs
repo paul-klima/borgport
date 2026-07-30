@@ -538,6 +538,57 @@ fn destructive_wrong_master_fails() {
 }
 
 #[test]
+fn new_project_with_path_sets_current_host() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    let src = f.source_with_file("np_src", "f.txt", "hi");
+    // --path shorthand sets the current host's path directly.
+    let o = f.run_in_stick(&["new-project", "np", "--path", &src], Some("pw"));
+    assert!(
+        o.status.success(),
+        "new-project --path failed: {}",
+        stderr(&o)
+    );
+    let o = f.run_in_stick(&["list-projects"], None);
+    assert!(
+        stdout(&o).contains(&src),
+        "path should be set: {}",
+        stdout(&o)
+    );
+    // backup works immediately (no edit-project needed)
+    assert!(f.run_in_stick(&["backup", "np"], None).status.success());
+}
+
+#[test]
+fn edit_project_path_shortcut() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    // create with pending path, then set it via --path
+    assert!(f
+        .run_in_stick(&["new-project", "np"], Some("pw"))
+        .status
+        .success());
+    let src = f.source_with_file("np2_src", "f.txt", "hi");
+    let o = f.run_in_stick(&["edit-project", "np", "--path", &src], None);
+    assert!(o.status.success(), "edit --path failed: {}", stderr(&o));
+    let o = f.run_in_stick(&["list-projects"], None);
+    assert!(stdout(&o).contains(&src), "{}", stdout(&o));
+}
+
+#[test]
+fn edit_project_without_changes_errors() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    assert!(f
+        .run_in_stick(&["new-project", "np"], Some("pw"))
+        .status
+        .success());
+    let o = f.run_in_stick(&["edit-project", "np"], None);
+    assert!(!o.status.success(), "no-op edit should fail");
+    assert!(stderr(&o).contains("nothing to change"), "{}", stderr(&o));
+}
+
+#[test]
 fn edit_project_add_remove_host() {
     let f = Fixture::new();
     assert!(f.init("pw").status.success());

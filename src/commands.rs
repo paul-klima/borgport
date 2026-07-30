@@ -104,8 +104,8 @@ pub fn lock() -> Result<()> {
 
 // --- phase 3: projects, backup, versions -------------------------------
 
-/// `borgport new-project <name> [--host H=P ...]` — create a repo + key.
-pub fn new_project(name: String, hosts: Vec<String>) -> Result<()> {
+/// `borgport new-project <name> [--path DIR] [--host H=P ...]` — repo + key.
+pub fn new_project(name: String, path: Option<String>, hosts: Vec<String>) -> Result<()> {
     validate_project_name(&name)?;
     let root = root::find()?;
 
@@ -132,15 +132,21 @@ pub fn new_project(name: String, hosts: Vec<String>) -> Result<()> {
     );
     vault.save(&vault_path, &master)?;
 
-    // Whitelist from --host flags, defaulting to the current host (pending).
+    // Whitelist from --host flags plus the --path shorthand (current host),
+    // defaulting to the current host with a pending path.
+    let here = hostname();
     let mut hostmap: BTreeMap<String, String> = BTreeMap::new();
     for entry in &hosts {
         let (h, p) = entry.split_once('=').unwrap_or((entry.as_str(), ""));
         hostmap.insert(h.trim().to_string(), p.trim().to_string());
     }
-    if hostmap.is_empty() {
-        hostmap.insert(hostname(), String::new());
+    if let Some(p) = &path {
+        hostmap.insert(here.clone(), p.clone());
     }
+    if hostmap.is_empty() {
+        hostmap.insert(here.clone(), String::new());
+    }
+    let here_pending = hostmap.get(&here).map(|p| p.is_empty()).unwrap_or(true);
     projects.projects.insert(
         name.clone(),
         ProjectConfig {
@@ -157,6 +163,10 @@ pub fn new_project(name: String, hosts: Vec<String>) -> Result<()> {
     session::store(&root.marker.id, &vault.to_toml()?, ttl)?;
 
     println!("created project `{name}` (repo + key stored in vault)");
+    if here_pending {
+        println!("no path set for host `{here}` yet — set it with:");
+        println!("  borgport edit-project {name} --path <dir>");
+    }
     Ok(())
 }
 
@@ -291,18 +301,25 @@ pub fn diff(project: String, from: String, to: String) -> Result<()> {
     Ok(())
 }
 
-/// `borgport edit-project <name> [--add-host H=P] [--remove-host H]`.
+/// `borgport edit-project <name> [--path DIR] [--add-host H=P] [--remove-host H]`.
 pub fn edit_project(
     project: String,
+    path: Option<String>,
     add_host: Vec<String>,
     remove_host: Vec<String>,
 ) -> Result<()> {
+    if path.is_none() && add_host.is_empty() && remove_host.is_empty() {
+        bail!("nothing to change — use --path <dir>, --add-host H=P, or --remove-host H");
+    }
     let root = root::find()?;
     let mut projects = Projects::load(&root.path)?;
     let pcfg = projects
         .projects
         .get_mut(&project)
         .with_context(|| format!("unknown project `{project}`"))?;
+    if let Some(p) = &path {
+        pcfg.hosts.insert(hostname(), p.clone());
+    }
     for entry in &add_host {
         let (h, p) = entry.split_once('=').unwrap_or((entry.as_str(), ""));
         pcfg.hosts
