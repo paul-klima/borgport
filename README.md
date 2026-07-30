@@ -27,24 +27,74 @@ wrapper — no server, everything runs from the stick.
 └── .borgport-root  marker + expected filesystem UUID
 ```
 
+## Installation
+
+Nothing is installed on any host — borgport runs entirely from the stick.
+
+### 1. Build the release bundle (once, on a machine with Rust)
+
+```bash
+make package        # → borgport-<version>-x86_64.tgz
+```
+
+The tarball bundles the static `borgport` binary plus portable `borg`, `age`,
+`delta` and `difft`, `activate.sh`, config templates, this README and the man
+page. Use `BUNDLE_TOOLS=0 make package` to skip the helper tools and rely on
+system-installed ones instead.
+
+Toolchain on a bare machine:
+
+```bash
+rustup target add x86_64-unknown-linux-musl && sudo apt install musl-tools
+```
+
+### 2. Unpack onto the (LUKS-unlocked) stick
+
+```bash
+tar xzf borgport-<version>-x86_64.tgz -C /media/you/STICK/
+# → /media/you/STICK/borgport/   (this directory is the stick root)
+```
+
+### 3. Initialise the stick (once)
+
+```bash
+/media/you/STICK/borgport/bin/borgport init /media/you/STICK/borgport
+```
+
+Prompts for the master password (twice) and creates `data/`, an empty
+`vault.age`, the `.borgport-root` marker (with the filesystem UUID), and the
+skeleton config.
+
+### 4. Activate on each host
+
+```bash
+source /media/you/STICK/borgport/activate.sh
+```
+
+Puts `bin/` on `PATH`, sets the `BORG_*` environment, locates the stick root,
+and loads shell completion (bash/zsh). To make it automatic, add to your
+`~/.bashrc` / `~/.zshrc` (the mount path differs per host):
+
+```bash
+[ -f /media/you/STICK/borgport/activate.sh ] && . /media/you/STICK/borgport/activate.sh
+```
+
+> **Protect the keys.** Losing `vault.age` loses every repo, and one stick is a
+> single point of failure. Run `borgport export-meta <off-stick-dir>` regularly,
+> and store the master password separately (there is no recovery).
+
 ## Quick start
 
 ```bash
-# 1. Unpack the release onto the (unlocked) stick, then initialise it:
-./bin/borgport init /media/you/STICK/BACKUP     # sets the master password
-
-# 2. On each host, activate (PATH, borg env, completion):
-source /media/you/STICK/BACKUP/activate.sh
-
-# 3. Unlock the vault for this session (cached ~15 min):
+# 1. Unlock the vault for this session (cached ~15 min):
 borgport unlock
 
-# 4. Create a project and back it up:
+# 2. Create a project and back it up:
 borgport new-project notes --host $(hostname)=/home/you/notes
 borgport backup notes -m "before the big refactor"
 borgport list-versions notes
 
-# 5. Transfer to another host: move the stick, activate, unlock, then:
+# 3. Transfer to another host: move the stick, activate, unlock, then:
 borgport restore notes --target /home/you/notes     # shows a diff, asks first
 ```
 
