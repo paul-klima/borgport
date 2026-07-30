@@ -59,6 +59,21 @@ impl Fixture {
         c.env("BORGPORT_MASTER", master);
         c.output().unwrap()
     }
+
+    /// Create a source directory with one file, return its path as a string.
+    fn source_with_file(&self, dir: &str, file: &str, content: &str) -> String {
+        let d = self._dir.path().join(dir);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(file), content).unwrap();
+        d.to_string_lossy().into_owned()
+    }
+}
+
+fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .unwrap()
+        .trim()
+        .to_string()
 }
 
 fn stdout(o: &Output) -> String {
@@ -166,10 +181,85 @@ fn commands_require_stick_root() {
 }
 
 #[test]
-fn stub_command_reports_phase() {
+fn new_project_backup_list_flow() {
     let f = Fixture::new();
     assert!(f.init("pw").status.success());
+    let src = f.source_with_file("proj_a", "hello.txt", "hello world");
+    let host = hostname();
+
+    let o = f.run_in_stick(
+        &[
+            "new-project",
+            "projekt-a",
+            "--host",
+            &format!("{host}={src}"),
+        ],
+        Some("pw"),
+    );
+    assert!(o.status.success(), "new-project failed: {}", stderr(&o));
+
+    // Repo + config were created.
+    assert!(f.root.join("data/repos/projekt-a").is_dir());
+    let projects = std::fs::read_to_string(f.root.join("config/projects.toml")).unwrap();
+    assert!(projects.contains("projekt-a"), "{projects}");
+
+    // backup uses the session refreshed by new-project (no re-unlock).
     let o = f.run_in_stick(&["backup", "projekt-a"], None);
+    assert!(o.status.success(), "backup failed: {}", stderr(&o));
+
+    // list-versions shows exactly one archive named <host>-<time>.
+    let o = f.run_in_stick(&["list-versions", "projekt-a"], None);
+    assert!(o.status.success(), "list-versions failed: {}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains(&host), "archive should carry hostname: {out}");
+    assert!(out.lines().count() >= 2, "expected a version row: {out}");
+}
+
+#[test]
+fn backup_unknown_project_fails() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    // establish a session
+    assert!(f.run_in_stick(&["unlock"], Some("pw")).status.success());
+    let o = f.run_in_stick(&["backup", "does-not-exist"], None);
     assert!(!o.status.success());
-    assert!(stderr(&o).contains("phase 3"), "{}", stderr(&o));
+    assert!(stderr(&o).contains("unknown project"), "{}", stderr(&o));
+}
+
+#[test]
+fn list_versions_locked_fails() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    let src = f.source_with_file("proj_b", "f.txt", "data");
+    let host = hostname();
+    assert!(f
+        .run_in_stick(
+            &[
+                "new-project",
+                "projekt-b",
+                "--host",
+                &format!("{host}={src}")
+            ],
+            Some("pw"),
+        )
+        .status
+        .success());
+    // lock, then a session-requiring command must fail
+    assert!(f.run_in_stick(&["lock"], None).status.success());
+    let o = f.run_in_stick(&["list-versions", "projekt-b"], None);
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("unlock"), "{}", stderr(&o));
+}
+
+#[test]
+fn new_project_rejects_bad_name() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    let o = f.run_in_stick(&["new-project", "../evil"], Some("pw"));
+    assert!(!o.status.success());
+    assert!(
+        stderr(&o).contains("invalid project name"),
+        "{}",
+        stderr(&o)
+    );
 }

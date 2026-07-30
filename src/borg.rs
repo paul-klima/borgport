@@ -1,0 +1,226 @@
+//! Thin wrapper around the `borg` binary.
+//!
+//! Each [`Borg`] is bound to one project's repository. The borg key lives only
+//! in the vault; it is materialized to a tmpfs keyfile for the lifetime of the
+//! wrapper (via `BORG_KEY_FILE`) and removed on drop. borg state (base,
+//! security, cache) is pointed at stick/tmpfs/host paths per config, so the
+//! host stays clean and repos remain portable across mount points.
+
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use crate::config::{Cache, GlobalConfig};
+use crate::session;
+use crate::vault::ProjectSecret;
+
+/// A borg context for one project repo (keyfile materialized in tmpfs).
+pub struct Borg {
+    repo: PathBuf,
+    env: Vec<(String, String)>,
+    _keyfile: KeyfileGuard,
+}
+
+/// One archive (version) in a repo.
+#[derive(Debug, Clone)]
+pub struct Archive {
+    pub name: String,
+    pub start: String,
+}
+
+/// Removes the materialized tmpfs keyfile when the borg context is dropped.
+struct KeyfileGuard {
+    path: PathBuf,
+}
+impl Drop for KeyfileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn keys_dir() -> PathBuf {
+    session::runtime_dir().join("keys")
+}
+
+fn repo_path(root: &Path, project: &str) -> PathBuf {
+    root.join("data/repos").join(project)
+}
+
+fn write_keyfile(path: &Path, content: &str) -> Result<()> {
+    let dir = keys_dir();
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).ok();
+    fs::write(path, content).with_context(|| format!("writing keyfile {}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("chmod {}", path.display()))?;
+    Ok(())
+}
+
+/// Build the borg environment for a repo (paths + passphrase + keyfile).
+fn borg_env(
+    root: &Path,
+    cfg: &GlobalConfig,
+    passphrase: &str,
+    keyfile: &Path,
+) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("BORG_PASSPHRASE".to_string(), passphrase.to_string()),
+        ("BORG_KEY_FILE".to_string(), keyfile.display().to_string()),
+        (
+            "BORG_BASE_DIR".to_string(),
+            root.join("state/borg-base").display().to_string(),
+        ),
+        (
+            "BORG_SECURITY_DIR".to_string(),
+            root.join("state/borg-security").display().to_string(),
+        ),
+        // The stick mounts at a different path on each host.
+        (
+            "BORG_RELOCATED_REPO_ACCESS_IS_OK".to_string(),
+            "yes".to_string(),
+        ),
+    ];
+    let cache = match cfg.settings.cache {
+        Cache::Stick => Some(root.join("state/borg-cache")),
+        Cache::Tmpfs => Some(session::runtime_dir().join("borg-cache")),
+        Cache::Host => std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/borg")),
+    };
+    if let Some(dir) = cache {
+        env.push(("BORG_CACHE_DIR".to_string(), dir.display().to_string()));
+    }
+    env
+}
+
+fn run_borg(env: &[(String, String)], args: &[&str]) -> Result<Output> {
+    let mut cmd = Command::new("borg");
+    cmd.args(args);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd
+        .output()
+        .context("failed to run `borg` (is borgbackup installed and on PATH?)")?;
+    if !out.status.success() {
+        bail!(
+            "borg {} failed:\n{}",
+            args.first().copied().unwrap_or(""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(out)
+}
+
+/// Initialise a new keyfile-mode repo and return the generated keyfile
+/// contents (to be stored in the vault). The on-disk keyfile is removed.
+pub fn init_repo(
+    root: &Path,
+    project: &str,
+    passphrase: &str,
+    cfg: &GlobalConfig,
+) -> Result<String> {
+    let repo = repo_path(root, project);
+    if repo.exists() {
+        bail!("repository already exists at {}", repo.display());
+    }
+    if let Some(parent) = repo.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let keyfile = keys_dir().join(format!("{project}.init.borgkey"));
+    fs::create_dir_all(keys_dir()).ok();
+    let _ = fs::remove_file(&keyfile);
+
+    let env = borg_env(root, cfg, passphrase, &keyfile);
+    run_borg(
+        &env,
+        &["init", "-e", "keyfile-blake2", &repo.display().to_string()],
+    )?;
+
+    let content = fs::read_to_string(&keyfile)
+        .with_context(|| format!("reading generated keyfile {}", keyfile.display()))?;
+    let _ = fs::remove_file(&keyfile);
+    Ok(content)
+}
+
+impl Borg {
+    /// Open an existing project repo, materializing its key from the vault.
+    pub fn open(
+        root: &Path,
+        project: &str,
+        secret: &ProjectSecret,
+        cfg: &GlobalConfig,
+    ) -> Result<Self> {
+        let content = secret
+            .keyfile
+            .as_deref()
+            .context("project has no keyfile stored in the vault")?;
+        let keyfile = keys_dir().join(format!("{project}.borgkey"));
+        write_keyfile(&keyfile, content)?;
+        let env = borg_env(root, cfg, &secret.borg_passphrase, &keyfile);
+        Ok(Borg {
+            repo: repo_path(root, project),
+            env,
+            _keyfile: KeyfileGuard { path: keyfile },
+        })
+    }
+
+    fn repo_str(&self) -> String {
+        self.repo.display().to_string()
+    }
+
+    /// Create an archive named `{hostname}-{utc}` from `source`.
+    pub fn create(
+        &self,
+        source: &Path,
+        excludes: &[String],
+        compression: &str,
+        comment: Option<&str>,
+    ) -> Result<()> {
+        let archive = format!(
+            "{}::{{hostname}}-{{utcnow:%Y-%m-%dT%H:%M:%S}}",
+            self.repo_str()
+        );
+        let mut args: Vec<String> =
+            vec!["create".into(), "--compression".into(), compression.into()];
+        for e in excludes {
+            args.push("--exclude".into());
+            args.push(e.clone());
+        }
+        if let Some(c) = comment {
+            args.push("--comment".into());
+            args.push(c.into());
+        }
+        args.push(archive);
+        args.push(source.display().to_string());
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_borg(&self.env, &refs)?;
+        Ok(())
+    }
+
+    /// List archives (versions), oldest first.
+    pub fn list(&self) -> Result<Vec<Archive>> {
+        let out = run_borg(&self.env, &["list", "--json", &self.repo_str()])?;
+        #[derive(Deserialize)]
+        struct ListOut {
+            archives: Vec<ArchiveJson>,
+        }
+        #[derive(Deserialize)]
+        struct ArchiveJson {
+            name: String,
+            #[serde(default)]
+            start: String,
+        }
+        let parsed: ListOut =
+            serde_json::from_slice(&out.stdout).context("parsing `borg list --json` output")?;
+        Ok(parsed
+            .archives
+            .into_iter()
+            .map(|a| Archive {
+                name: a.name,
+                start: a.start,
+            })
+            .collect())
+    }
+}

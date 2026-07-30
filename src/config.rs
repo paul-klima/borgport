@@ -5,10 +5,10 @@
 //!   - `projects.toml` — per-project host→path whitelist and overrides
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Hardcoded compression default; overridable via `[settings] compression`.
 pub const DEFAULT_COMPRESSION: &str = "zstd,6";
@@ -99,23 +99,50 @@ impl GlobalConfig {
 // --- Projects (projects.toml) ------------------------------------------
 
 /// Top-level project registry loaded from `config/projects.toml`.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Projects {
     #[serde(default)]
     pub projects: BTreeMap<String, ProjectConfig>,
 }
 
 impl Projects {
+    fn path(root: &Path) -> PathBuf {
+        root.join("config/projects.toml")
+    }
+
     pub fn load(root: &Path) -> Result<Self> {
-        let path = root.join("config/projects.toml");
+        let path = Self::path(root);
         let raw =
             fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
         toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))
     }
+
+    /// Load, or return an empty registry if the file does not exist yet.
+    pub fn load_or_default(root: &Path) -> Result<Self> {
+        let path = Self::path(root);
+        match fs::read_to_string(&path) {
+            Ok(raw) => toml::from_str(&raw).with_context(|| format!("parsing {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    /// Serialize and write the registry atomically.
+    pub fn save(&self, root: &Path) -> Result<()> {
+        let path = Self::path(root);
+        let body = toml::to_string(self).context("serializing projects")?;
+        let text = format!(
+            "# Managed by borgport — prefer `borgport new-project`/`edit-project`.\n\n{body}"
+        );
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
+        fs::rename(&tmp, &path).with_context(|| format!("renaming into {}", path.display()))?;
+        Ok(())
+    }
 }
 
 /// One project's backup configuration.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ProjectConfig {
     /// `active` or `archived` — archived projects drop out of `--all`.
     #[serde(default = "default_status")]

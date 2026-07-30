@@ -34,10 +34,14 @@ pub enum Command {
     Status,
 
     // --- Projects ------------------------------------------------------
-    /// Create a new project: repo + key + config entry. [phase 3]
+    /// Create a new project: repo + key + config entry.
     NewProject {
         /// Project name (used as repo directory and config key).
         name: String,
+        /// Host mapping HOST=PATH (repeatable). Omit PATH to mark it pending.
+        /// If none given, the current host is added with an empty path.
+        #[arg(long = "host", value_name = "HOST=PATH")]
+        host: Vec<String>,
     },
     /// Edit a project's host→path whitelist. [phase 3]
     EditProject {

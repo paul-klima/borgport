@@ -36,7 +36,8 @@ pub fn now() -> u64 {
         .unwrap_or(0)
 }
 
-fn runtime_dir() -> PathBuf {
+/// Base tmpfs directory for borgport runtime state (session + keyfiles).
+pub fn runtime_dir() -> PathBuf {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|p| p.is_dir())

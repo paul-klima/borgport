@@ -8,6 +8,7 @@
 // Remove once the command bodies are implemented (phase 3+).
 #![allow(dead_code)]
 
+mod borg;
 mod cli;
 mod commands;
 mod config;
@@ -44,12 +45,17 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Lock => commands::lock(),
 
         // Phase 3 — core project/backup/restore.
-        Command::NewProject { .. } => commands::pending("new-project", 3),
+        Command::NewProject { name, host } => commands::new_project(name, host),
         Command::EditProject { .. } => commands::pending("edit-project", 3),
         Command::ArchiveProject { .. } => commands::pending("archive-project", 3),
-        Command::Backup { .. } => commands::pending("backup", 3),
+        Command::Backup {
+            project,
+            path,
+            all,
+            message,
+        } => commands::backup(project, path, all, message),
         Command::Restore { .. } => commands::pending("restore", 3),
-        Command::ListVersions { .. } => commands::pending("list-versions", 3),
+        Command::ListVersions { project } => commands::list_versions(project),
         Command::Diff { .. } => commands::pending("diff", 3),
         Command::Mount { .. } => commands::pending("mount", 3),
         Command::Umount { .. } => commands::pending("umount", 3),

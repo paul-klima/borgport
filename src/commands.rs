@@ -2,15 +2,17 @@
 //! Phase 2 wired: init/unlock/lock. The rest are `pending` stubs.
 
 use anyhow::{bail, Context, Result};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::config::{GlobalConfig, Projects};
-use crate::root::{self, UuidCheck};
+use crate::borg::{self, Borg};
+use crate::config::{GlobalConfig, ProjectConfig, Projects};
+use crate::root::{self, Root, UuidCheck};
 use crate::session;
-use crate::vault::Vault;
+use crate::vault::{ProjectSecret, Vault};
 
 /// Default session lifetime when config has no `agent_timeout`.
 const DEFAULT_TTL: u64 = 900;
@@ -102,6 +104,131 @@ pub fn lock() -> Result<()> {
     let root = root::find()?;
     session::clear(&root.marker.id)?;
     println!("locked");
+    Ok(())
+}
+
+// --- phase 3: projects, backup, versions -------------------------------
+
+/// `borgport new-project <name> [--host H=P ...]` — create a repo + key.
+pub fn new_project(name: String, hosts: Vec<String>) -> Result<()> {
+    validate_project_name(&name)?;
+    let root = root::find()?;
+
+    let mut projects = Projects::load_or_default(&root.path)?;
+    if projects.projects.contains_key(&name) {
+        bail!("project `{name}` already exists");
+    }
+    let cfg = GlobalConfig::load(&root.path)?;
+
+    // Opening + saving the vault needs the master password directly.
+    let master = read_master(false)?;
+    let vault_path = root.path.join("data/vault.age");
+    let mut vault = Vault::open(&vault_path, &master)?;
+
+    // Create the borg repo (keyfile mode); the key comes back for the vault.
+    let passphrase = random_hex(32);
+    let keyfile = borg::init_repo(&root.path, &name, &passphrase, &cfg)?;
+    vault.secrets.insert(
+        name.clone(),
+        ProjectSecret {
+            borg_passphrase: passphrase,
+            keyfile: Some(keyfile),
+        },
+    );
+    vault.save(&vault_path, &master)?;
+
+    // Whitelist from --host flags, defaulting to the current host (pending).
+    let mut hostmap: BTreeMap<String, String> = BTreeMap::new();
+    for entry in &hosts {
+        let (h, p) = entry.split_once('=').unwrap_or((entry.as_str(), ""));
+        hostmap.insert(h.trim().to_string(), p.trim().to_string());
+    }
+    if hostmap.is_empty() {
+        hostmap.insert(hostname(), String::new());
+    }
+    projects.projects.insert(
+        name.clone(),
+        ProjectConfig {
+            status: "active".to_string(),
+            hosts: hostmap,
+            exclude: Vec::new(),
+        },
+    );
+    projects.save(&root.path)?;
+
+    // Refresh the session so `backup` works without a separate `unlock`.
+    let ttl = ttl_from_config(&root.path);
+    session::store(&root.marker.id, &vault.to_toml()?, ttl)?;
+
+    println!("created project `{name}` (repo + key stored in vault)");
+    Ok(())
+}
+
+/// `borgport backup [project] [--path P] [--all] [-m msg]`.
+pub fn backup(
+    project: Option<String>,
+    path: Option<String>,
+    all: bool,
+    message: Option<String>,
+) -> Result<()> {
+    let root = root::find()?;
+    let vault = require_session(&root)?;
+    let cfg = GlobalConfig::load(&root.path)?;
+    let projects = Projects::load(&root.path)?;
+    let host = hostname();
+
+    let targets = backup_targets(&projects, project, all, &host)?;
+    for name in targets {
+        let pcfg = projects
+            .projects
+            .get(&name)
+            .with_context(|| format!("unknown project `{name}`"))?;
+        let source = match &path {
+            Some(p) => p.clone(),
+            None => pcfg
+                .path_on(&host)
+                .with_context(|| {
+                    format!("`{name}` has no path on host `{host}` (whitelist it or use --path)")
+                })?
+                .to_string(),
+        };
+        let secret = vault
+            .secrets
+            .get(&name)
+            .with_context(|| format!("no key for `{name}` in the vault"))?;
+        let borg = Borg::open(&root.path, &name, secret, &cfg)?;
+        let excludes = merged_excludes(&cfg, pcfg);
+        borg.create(
+            Path::new(&source),
+            &excludes,
+            cfg.settings.compression(),
+            message.as_deref(),
+        )?;
+        println!("backed up `{name}` from {source}");
+    }
+    Ok(())
+}
+
+/// `borgport list-versions <project>`.
+pub fn list_versions(project: String) -> Result<()> {
+    let root = root::find()?;
+    let vault = require_session(&root)?;
+    let cfg = GlobalConfig::load(&root.path)?;
+    let secret = vault
+        .secrets
+        .get(&project)
+        .with_context(|| format!("no key for `{project}` in the vault"))?;
+    let borg = Borg::open(&root.path, &project, secret, &cfg)?;
+    let archives = borg.list()?;
+    if archives.is_empty() {
+        println!("(no versions yet — run `borgport backup {project}`)");
+        return Ok(());
+    }
+    println!("{:<4} {:<20} ARCHIVE", "#", "WHEN");
+    for (i, a) in archives.iter().enumerate() {
+        let when = a.start.replace('T', " ");
+        println!("{:<4} {:<20} {}", i + 1, when, a.name);
+    }
     Ok(())
 }
 
@@ -219,11 +346,75 @@ fn ttl_from_config(root: &Path) -> u64 {
 }
 
 fn random_id() -> String {
-    let mut buf = [0u8; 16];
+    random_hex(16)
+}
+
+/// `bytes` of cryptographic randomness, hex-encoded (2 chars per byte).
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
     if let Ok(mut f) = fs::File::open("/dev/urandom") {
         let _ = f.read_exact(&mut buf);
     }
     buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Reject names that could escape the repos directory or confuse borg.
+fn validate_project_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && !name.starts_with('.');
+    if !ok {
+        bail!("invalid project name `{name}` (use letters, digits, '.', '_', '-'; no leading dot)");
+    }
+    Ok(())
+}
+
+/// Decrypted vault from the active session, or an error telling the user to
+/// unlock first.
+fn require_session(root: &Root) -> Result<Vault> {
+    match session::load(&root.marker.id)? {
+        Some(s) => Vault::from_toml(&s.vault_toml),
+        None => bail!("locked — run `borgport unlock` first"),
+    }
+}
+
+/// Resolve which projects a `backup` invocation targets.
+fn backup_targets(
+    projects: &Projects,
+    project: Option<String>,
+    all: bool,
+    host: &str,
+) -> Result<Vec<String>> {
+    if all {
+        if project.is_some() {
+            bail!("pass either a project or --all, not both");
+        }
+        let names: Vec<String> = projects
+            .projects
+            .iter()
+            .filter(|(_, c)| c.is_active() && c.path_on(host).is_some())
+            .map(|(n, _)| n.clone())
+            .collect();
+        if names.is_empty() {
+            bail!("no active projects with a path on host `{host}`");
+        }
+        Ok(names)
+    } else {
+        let name = project.context("specify a project, or use --all")?;
+        if !projects.projects.contains_key(&name) {
+            bail!("unknown project `{name}`");
+        }
+        Ok(vec![name])
+    }
+}
+
+/// Global default excludes followed by the project's own.
+fn merged_excludes(cfg: &GlobalConfig, project: &ProjectConfig) -> Vec<String> {
+    let mut out = cfg.defaults.exclude.clone();
+    out.extend(project.exclude.iter().cloned());
+    out
 }
 
 fn human_secs(secs: u64) -> String {
