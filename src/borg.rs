@@ -223,6 +223,41 @@ impl Borg {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// Repository info/stats (`borg info`).
+    pub fn info(&self) -> Result<String> {
+        let out = run_borg(&self.env, None, &["info", &self.repo_str()])?;
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Verify repository integrity (`borg check`).
+    pub fn check(&self) -> Result<()> {
+        run_borg(&self.env, None, &["check", &self.repo_str()])?;
+        Ok(())
+    }
+
+    /// Mount an archive as a filesystem (`borg mount`; needs FUSE).
+    pub fn mount(&self, archive: &str, mountpoint: &Path) -> Result<()> {
+        fs::create_dir_all(mountpoint)
+            .with_context(|| format!("creating {}", mountpoint.display()))?;
+        let spec = format!("{}::{}", self.repo_str(), archive);
+        run_borg(
+            &self.env,
+            None,
+            &["mount", &spec, &mountpoint.display().to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Unmount a mounted archive (`borg umount`).
+    pub fn umount(&self, mountpoint: &Path) -> Result<()> {
+        run_borg(
+            &self.env,
+            None,
+            &["umount", &mountpoint.display().to_string()],
+        )?;
+        Ok(())
+    }
+
     /// List archives (versions), oldest first.
     pub fn list(&self) -> Result<Vec<Archive>> {
         let out = run_borg(&self.env, None, &["list", "--json", &self.repo_str()])?;

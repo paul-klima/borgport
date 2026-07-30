@@ -358,6 +358,59 @@ fn restore_abort_leaves_target_untouched() {
 }
 
 #[test]
+fn edit_project_add_remove_host() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    f.prepare_backup("proj", "f.txt", "x");
+    let host = hostname();
+    let o = f.run_in_stick(
+        &[
+            "edit-project",
+            "proj",
+            "--add-host",
+            "nas=/srv/proj",
+            "--remove-host",
+            &host,
+        ],
+        None,
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    let cfg = std::fs::read_to_string(f.root.join("config/projects.toml")).unwrap();
+    assert!(cfg.contains("nas"), "added host missing: {cfg}");
+    assert!(cfg.contains("/srv/proj"), "added path missing: {cfg}");
+    assert!(!cfg.contains(&host), "removed host should be gone: {cfg}");
+}
+
+#[test]
+fn archive_project_excluded_from_all() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    f.prepare_backup("proj", "f.txt", "x");
+    assert!(f
+        .run_in_stick(&["archive-project", "proj"], None)
+        .status
+        .success());
+    let cfg = std::fs::read_to_string(f.root.join("config/projects.toml")).unwrap();
+    assert!(cfg.contains("archived"), "{cfg}");
+    let o = f.run_in_stick(&["backup", "--all"], None);
+    assert!(!o.status.success(), "archived project must drop from --all");
+    assert!(stderr(&o).contains("no active projects"), "{}", stderr(&o));
+}
+
+#[test]
+fn info_and_check_ok() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    f.prepare_backup("proj", "f.txt", "hello");
+    let o = f.run_in_stick(&["info", "proj"], None);
+    assert!(o.status.success(), "info failed: {}", stderr(&o));
+    assert!(!stdout(&o).trim().is_empty());
+    let o = f.run_in_stick(&["check", "proj"], None);
+    assert!(o.status.success(), "check failed: {}", stderr(&o));
+    assert!(stdout(&o).contains("ok"), "{}", stdout(&o));
+}
+
+#[test]
 fn restore_mirror_deletes_extraneous() {
     let f = Fixture::new();
     assert!(f.init("pw").status.success());

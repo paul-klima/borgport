@@ -295,6 +295,85 @@ pub fn diff(project: String, from: String, to: String) -> Result<()> {
     Ok(())
 }
 
+/// `borgport edit-project <name> [--add-host H=P] [--remove-host H]`.
+pub fn edit_project(
+    project: String,
+    add_host: Vec<String>,
+    remove_host: Vec<String>,
+) -> Result<()> {
+    let root = root::find()?;
+    let mut projects = Projects::load(&root.path)?;
+    let pcfg = projects
+        .projects
+        .get_mut(&project)
+        .with_context(|| format!("unknown project `{project}`"))?;
+    for entry in &add_host {
+        let (h, p) = entry.split_once('=').unwrap_or((entry.as_str(), ""));
+        pcfg.hosts
+            .insert(h.trim().to_string(), p.trim().to_string());
+    }
+    for h in &remove_host {
+        pcfg.hosts.remove(h.trim());
+    }
+    projects.save(&root.path)?;
+    println!("updated `{project}`");
+    Ok(())
+}
+
+/// `borgport archive-project <name>` — deactivate; data is kept.
+pub fn archive_project(project: String) -> Result<()> {
+    let root = root::find()?;
+    let mut projects = Projects::load(&root.path)?;
+    let pcfg = projects
+        .projects
+        .get_mut(&project)
+        .with_context(|| format!("unknown project `{project}`"))?;
+    pcfg.status = "archived".to_string();
+    projects.save(&root.path)?;
+    println!("archived `{project}` (data kept; excluded from --all)");
+    Ok(())
+}
+
+/// `borgport info <project>` — repository stats.
+pub fn info(project: String) -> Result<()> {
+    let (borg, _root) = open_project(&project)?;
+    print!("{}", borg.info()?);
+    Ok(())
+}
+
+/// `borgport check <project>` — verify repository integrity.
+pub fn check(project: String) -> Result<()> {
+    let (borg, _root) = open_project(&project)?;
+    borg.check()?;
+    println!("`{project}`: repository ok");
+    Ok(())
+}
+
+/// `borgport mount <project> [version]` — mount an archive (needs FUSE).
+pub fn mount(project: String, version: Option<String>) -> Result<()> {
+    let (borg, root) = open_project(&project)?;
+    let archives = borg.list()?;
+    let archive = resolve_version(&archives, version.as_deref())?;
+    let mountpoint = root.path.join("state/mnt").join(&project);
+    borg.mount(&archive.name, &mountpoint)?;
+    println!(
+        "mounted `{project}` version `{}` at {}",
+        archive.name,
+        mountpoint.display()
+    );
+    println!("unmount with `borgport umount {project}`");
+    Ok(())
+}
+
+/// `borgport umount <project>`.
+pub fn umount(project: String) -> Result<()> {
+    let (borg, root) = open_project(&project)?;
+    let mountpoint = root.path.join("state/mnt").join(&project);
+    borg.umount(&mountpoint)?;
+    println!("unmounted `{project}`");
+    Ok(())
+}
+
 /// `borgport list-versions <project>`.
 pub fn list_versions(project: String) -> Result<()> {
     let root = root::find()?;
@@ -464,6 +543,19 @@ fn require_session(root: &Root) -> Result<Vault> {
         Some(s) => Vault::from_toml(&s.vault_toml),
         None => bail!("locked — run `borgport unlock` first"),
     }
+}
+
+/// Find the stick, require an unlocked session, and open the project's repo.
+fn open_project(project: &str) -> Result<(Borg, Root)> {
+    let root = root::find()?;
+    let vault = require_session(&root)?;
+    let cfg = GlobalConfig::load(&root.path)?;
+    let secret = vault
+        .secrets
+        .get(project)
+        .with_context(|| format!("no key for `{project}` in the vault"))?;
+    let borg = Borg::open(&root.path, project, secret, &cfg)?;
+    Ok((borg, root))
 }
 
 /// Resolve which projects a `backup` invocation targets.

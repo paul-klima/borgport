@@ -47,8 +47,12 @@ fn dispatch(command: Command) -> Result<()> {
 
         // Phase 3 — core project/backup/restore.
         Command::NewProject { name, host } => commands::new_project(name, host),
-        Command::EditProject { .. } => commands::pending("edit-project", 3),
-        Command::ArchiveProject { .. } => commands::pending("archive-project", 3),
+        Command::EditProject {
+            project,
+            add_host,
+            remove_host,
+        } => commands::edit_project(project, add_host, remove_host),
+        Command::ArchiveProject { project } => commands::archive_project(project),
         Command::Backup {
             project,
             path,
@@ -65,10 +69,10 @@ fn dispatch(command: Command) -> Result<()> {
         } => commands::restore(project, version, target, tool, force, mirror),
         Command::ListVersions { project } => commands::list_versions(project),
         Command::Diff { project, from, to } => commands::diff(project, from, to),
-        Command::Mount { .. } => commands::pending("mount", 3),
-        Command::Umount { .. } => commands::pending("umount", 3),
-        Command::Info { .. } => commands::pending("info", 3),
-        Command::Check { .. } => commands::pending("check", 3),
+        Command::Mount { project, version } => commands::mount(project, version),
+        Command::Umount { project } => commands::umount(project),
+        Command::Info { project } => commands::info(project),
+        Command::Check { project } => commands::check(project),
 
         // Phase 4 — destructive (behind fresh master-password gate).
         Command::DeleteProject { .. } => commands::pending("delete-project", 4),
