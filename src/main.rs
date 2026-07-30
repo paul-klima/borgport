@@ -4,10 +4,6 @@
 //! `doctor`/`status`/`list-projects`/`completion`. Remaining command bodies
 //! are stubbed and fail with a clear "planned for phase N" message.
 
-// Phase 1: config/CLI plumbing exists before all its consumers.
-// Remove once the command bodies are implemented (phase 3+).
-#![allow(dead_code)]
-
 mod borg;
 mod cli;
 mod commands;
@@ -39,6 +35,9 @@ fn dispatch(command: Command) -> Result<()> {
             clap_complete::generate(shell, &mut cmd, name, &mut io::stdout());
             Ok(())
         }
+        Command::Man => clap_mangen::Man::new(Cli::command())
+            .render(&mut io::stdout())
+            .map_err(Into::into),
 
         // Phase 2 — vault & session.
         Command::Init { path } => commands::init(path),

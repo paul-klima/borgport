@@ -1,0 +1,97 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH borgport 1  "borgport 0.1.0" 
+.SH NAME
+borgport \- Portable USB\-stick backup manager wrapping BorgBackup
+.SH SYNOPSIS
+\fBborgport\fR [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] <\fIsubcommands\fR>
+.SH DESCRIPTION
+Portable USB\-stick backup manager wrapping BorgBackup
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+\fB\-V\fR, \fB\-\-version\fR
+Print version
+.SH SUBCOMMANDS
+.TP
+borgport\-init(1)
+Initialise a fresh stick: structure, config, vault, marker
+.TP
+borgport\-unlock(1)
+Unlock the vault for this session (master password). [phase 2]
+.TP
+borgport\-lock(1)
+Lock the session, wiping cached keys. [phase 2]
+.TP
+borgport\-status(1)
+Show stick, session and project status
+.TP
+borgport\-new\-project(1)
+Create a new project: repo + key + config entry
+.TP
+borgport\-edit\-project(1)
+Edit a project\*(Aqs host→path whitelist. [phase 3]
+.TP
+borgport\-list\-projects(1)
+List all projects and their availability on the current host
+.TP
+borgport\-archive\-project(1)
+Archive (deactivate) a project; data is kept, drops from \-\-all. [phase 3]
+.TP
+borgport\-delete\-project(1)
+Delete a project\*(Aqs repo and config entry. [DESTRUCTIVE, phase 4]
+.TP
+borgport\-backup(1)
+Back up a project from the current host
+.TP
+borgport\-restore(1)
+Restore/transfer a project version to the current host (diff preview first)
+.TP
+borgport\-list\-versions(1)
+List versions (archives) of a project
+.TP
+borgport\-diff(1)
+Diff two versions of a project
+.TP
+borgport\-mount(1)
+Mount a project version as a filesystem (FUSE)
+.TP
+borgport\-umount(1)
+Unmount a mounted project
+.TP
+borgport\-info(1)
+Show repository info/stats for a project
+.TP
+borgport\-check(1)
+Verify repository integrity for a project
+.TP
+borgport\-prune(1)
+Apply retention, pruning old versions (per host). [DESTRUCTIVE, phase 4]
+.TP
+borgport\-delete\-version(1)
+Delete a specific version. [DESTRUCTIVE, phase 4]
+.TP
+borgport\-compact(1)
+Compact a repository to reclaim freed space. [DESTRUCTIVE, phase 4]
+.TP
+borgport\-export\-meta(1)
+Export config + vault as a plain tarball (bootstrap\-safe copy). [phase 5]
+.TP
+borgport\-snapshot\-meta(1)
+Snapshot config + binaries into the internal _meta repo. [phase 5]
+.TP
+borgport\-doctor(1)
+Show tool versions and environment diagnostics
+.TP
+borgport\-completion(1)
+Generate a shell completion script (source it from activate.sh)
+.TP
+borgport\-man(1)
+Generate the man page (roff) to stdout
+.TP
+borgport\-help(1)
+Print this message or the help of the given subcommand(s)
+.SH VERSION
+v0.1.0

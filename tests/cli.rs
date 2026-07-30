@@ -358,6 +358,52 @@ fn restore_abort_leaves_target_untouched() {
 }
 
 #[test]
+fn diff_between_versions_shows_change() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    let src = f.source_with_file("d_src", "f.txt", "one");
+    let host = hostname();
+    assert!(f
+        .run_in_stick(
+            &["new-project", "d", "--host", &format!("{host}={src}")],
+            Some("pw"),
+        )
+        .status
+        .success());
+    assert!(f.run_in_stick(&["backup", "d"], None).status.success());
+    std::fs::write(format!("{src}/f.txt"), "two, changed").unwrap();
+    assert!(f.run_in_stick(&["backup", "d"], None).status.success());
+
+    let o = f.run_in_stick(&["diff", "d", "1", "2"], None);
+    assert!(o.status.success(), "diff failed: {}", stderr(&o));
+    assert!(
+        stdout(&o).contains("f.txt"),
+        "diff should mention the file: {}",
+        stdout(&o)
+    );
+}
+
+#[test]
+fn backup_all_backs_up_current_host_projects() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    f.prepare_backup("proj", "f.txt", "x");
+    let o = f.run_in_stick(&["backup", "--all"], None);
+    assert!(o.status.success(), "backup --all failed: {}", stderr(&o));
+    assert!(stdout(&o).contains("backed up"), "{}", stdout(&o));
+}
+
+#[test]
+fn man_page_is_roff() {
+    let f = Fixture::new();
+    let o = f.run(&["man"]);
+    assert!(o.status.success());
+    let s = stdout(&o);
+    assert!(s.contains(".TH"), "not roff: {s}");
+    assert!(s.contains("borgport"), "{s}");
+}
+
+#[test]
 fn snapshot_meta_creates_meta_repo() {
     let f = Fixture::new();
     assert!(f.init("pw").status.success());

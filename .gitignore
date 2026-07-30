@@ -1,5 +1,9 @@
 # Rust build artifacts
 /target
 
+# Packaging output
+/dist
+/borgport-*.tgz
+
 # Claude Code local agent state
 /.claude

@@ -177,4 +177,6 @@ pub enum Command {
         #[arg(value_enum)]
         shell: Shell,
     },
+    /// Generate the man page (roff) to stdout.
+    Man,
 }

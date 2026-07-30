@@ -17,11 +17,6 @@ use crate::vault::{ProjectSecret, Vault};
 /// Default session lifetime when config has no `agent_timeout`.
 const DEFAULT_TTL: u64 = 900;
 
-/// Uniform "not implemented yet" result for stubbed commands.
-pub fn pending(cmd: &str, phase: u8) -> Result<()> {
-    bail!("`{cmd}` is not implemented yet (planned for phase {phase})")
-}
-
 /// Current hostname (Linux), used to key the per-project whitelist.
 pub fn hostname() -> String {
     fs::read_to_string("/proc/sys/kernel/hostname")
@@ -430,6 +425,20 @@ pub fn status() -> Result<()> {
         Some(s) => println!("session: unlocked ({} left)", human_secs(s.seconds_left())),
         None => println!("session: locked"),
     }
+    let cfg = GlobalConfig::load(&root.path)?;
+    let here = hostname();
+    if !cfg.hosts.is_empty() {
+        println!("known hosts:");
+        for (name, host) in &cfg.hosts {
+            let mark = if *name == here { " (this host)" } else { "" };
+            let desc = if host.desc.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", host.desc)
+            };
+            println!("  {name}{mark}{desc}");
+        }
+    }
     list_projects_at(&root.path)
 }
 
@@ -441,7 +450,6 @@ pub fn list_projects() -> Result<()> {
 
 fn list_projects_at(root: &Path) -> Result<()> {
     let projects = Projects::load(root)?;
-    let _global = GlobalConfig::load(root)?; // validated; defaults used in later phases
     let host = hostname();
     if projects.projects.is_empty() {
         println!("(no projects — create one with `borgport new-project <name>`)");

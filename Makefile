@@ -61,10 +61,17 @@ audit:
 deny:
 	$(CARGO) deny check
 
-## package: build the portable release tarball for the stick (phase 6)
+## man: regenerate the man page from the CLI definition
+.PHONY: man
+man:
+	@mkdir -p man
+	$(CARGO) run --quiet -- man > man/borgport.1
+	@echo "wrote man/borgport.1"
+
+## package: build the portable release tarball (bundles the tool binaries)
 .PHONY: package
-package: release
-	@echo "TODO(phase 6): assemble bin/ + activate.sh + templates into borgport-<ver>-x86_64.tgz"
+package:
+	./scripts/package.sh
 
 ## clean: remove build artifacts
 .PHONY: clean
