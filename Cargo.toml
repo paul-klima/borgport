@@ -15,6 +15,7 @@ age = "0.12.1"
 rpassword = "7.5.4"
 serde_json = "1.0.151"
 clap_mangen = "0.3.0"
+rustyline = "18"
 
 [profile.release]
 strip = true

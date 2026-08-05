@@ -347,6 +347,59 @@ fn restore_transfer_to_new_target() {
 }
 
 #[test]
+fn restore_to_missing_path_skips_diff_and_logs() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    f.prepare_backup("proj", "hello.txt", "hello world");
+
+    // Destination does not exist and no --force: the diff preview must be
+    // skipped (no confirmation prompt to hang on) and the restore must apply.
+    let target = f._dir.path().join("fresh");
+    let o = f.run_in_stick(
+        &["restore", "proj", "--target", target.to_str().unwrap()],
+        None,
+    );
+    assert!(o.status.success(), "restore failed: {}", stderr(&o));
+    assert!(
+        stdout(&o).contains("skipping diff preview"),
+        "should announce skip: {}",
+        stdout(&o)
+    );
+    assert_eq!(
+        std::fs::read_to_string(target.join("hello.txt")).unwrap(),
+        "hello world"
+    );
+
+    // A restore log was written under state/logs.
+    let logs: Vec<_> = std::fs::read_dir(f.root.join("state/logs"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("restore-proj-"))
+        .collect();
+    assert!(!logs.is_empty(), "expected a restore log file");
+}
+
+#[test]
+fn restore_without_path_non_tty_fails_fast() {
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    // Back up from an explicit source, then drop this host's path so restore
+    // has no configured destination. With stdin not a TTY, it must not block on
+    // the path prompt — it fails fast with guidance.
+    f.prepare_backup("proj", "hello.txt", "hi");
+    let host = hostname();
+    assert!(f
+        .run_in_stick(&["edit-project", "proj", "--remove-host", &host], None)
+        .status
+        .success());
+
+    let o = f.run_in_stick(&["restore", "proj"], None);
+    assert!(!o.status.success(), "restore without a path should fail");
+    assert!(stderr(&o).contains("has no path on host"), "{}", stderr(&o));
+}
+
+#[test]
 fn restore_abort_leaves_target_untouched() {
     let f = Fixture::new();
     assert!(f.init("pw").status.success());

@@ -242,13 +242,16 @@ pub fn backup(
             .with_context(|| format!("no key for `{name}` in the vault"))?;
         let borg = Borg::open(&root.path, &name, secret, &cfg)?;
         let excludes = merged_excludes(&cfg, pcfg);
+        let log = op_log_path(&root.path, "backup", &name);
+        println!("backing up `{name}` from {source} …");
         borg.create(
             Path::new(&source),
             &excludes,
             cfg.settings.compression(),
             message.as_deref(),
+            Some(&log),
         )?;
-        println!("backed up `{name}` from {source}");
+        println!("backed up `{name}` from {source} (log: {})", log.display());
     }
     Ok(())
 }
@@ -266,21 +269,31 @@ pub fn restore(
     let root = root::find()?;
     let vault = require_session(&root)?;
     let cfg = GlobalConfig::load(&root.path)?;
-    let projects = Projects::load(&root.path)?;
+    let mut projects = Projects::load(&root.path)?;
     let host = hostname();
 
     let pcfg = projects
         .projects
         .get(&project)
         .with_context(|| format!("unknown project `{project}`"))?;
-    let dest = match target {
-        Some(t) => t,
-        None => pcfg
-            .path_on(&host)
-            .with_context(|| {
-                format!("`{project}` has no path on host `{host}` (use --target or edit-project)")
-            })?
-            .to_string(),
+
+    // Resolve the restore destination. Precedence: explicit --target, then the
+    // host's configured path, then — on an interactive terminal — a prompt that
+    // Tab-completes host paths. A path entered at the prompt is remembered for
+    // this host so the next restore/backup needs no --target. `persist` marks
+    // that we should write the chosen path back into projects.toml.
+    let configured = pcfg.path_on(&host).map(str::to_string);
+    let (dest, persist) = match (target, configured) {
+        (Some(t), _) => (t, false),
+        (None, Some(p)) => (p, false),
+        (None, None) => match prompt_path(&format!(
+            "`{project}` has no path on host `{host}`.\n  restore path (Tab completes, empty to abort): "
+        ))? {
+            Some(p) => (p, true),
+            None => bail!(
+                "`{project}` has no path on host `{host}` (use --target or edit-project)"
+            ),
+        },
     };
 
     let secret = vault
@@ -296,10 +309,16 @@ pub fn restore(
     // the stick — not tmpfs — avoids OOM when restoring large projects.
     let staging = root.path.join("state/restore").join(&project);
     let _ = fs::remove_dir_all(&staging);
-    borg.extract(&archive.name, &staging)?;
+    let log = op_log_path(&root.path, "restore", &project);
+    println!("extracting `{project}` version `{}` …", archive.name);
+    borg.extract(&archive.name, &staging, Some(&log))?;
 
     let dest_path = Path::new(&dest);
-    if !force {
+    // A first restore onto a host has nothing local to compare against, so the
+    // diff preview is meaningless (and can hang on GUI/pager diff tools). Skip
+    // it when the destination does not exist yet and go straight to restoring.
+    let dest_exists = dest_path.exists();
+    if !force && dest_exists {
         let tool = crate::diff::Tool::parse(
             tool.as_deref()
                 .or(cfg.settings.diff_tool.as_deref())
@@ -314,12 +333,29 @@ pub fn restore(
             println!("aborted; nothing changed");
             return Ok(());
         }
+    } else if !force {
+        println!("{dest} does not exist yet — first restore, skipping diff preview");
     }
 
     fs::create_dir_all(dest_path).with_context(|| format!("creating {dest}"))?;
+    println!("applying files to {dest} …");
     copy_tree(&staging, dest_path, mirror)?;
     let _ = fs::remove_dir_all(&staging);
-    println!("restored `{project}` version `{}` to {dest}", archive.name);
+
+    // Remember an interactively-entered path for next time.
+    if persist {
+        if let Some(pc) = projects.projects.get_mut(&project) {
+            pc.hosts.insert(host.clone(), dest.clone());
+            projects.save(&root.path)?;
+            println!("saved restore path for host `{host}`: {dest}");
+        }
+    }
+
+    println!(
+        "restored `{project}` version `{}` to {dest} (log: {})",
+        archive.name,
+        log.display()
+    );
     Ok(())
 }
 
@@ -960,6 +996,90 @@ fn prompt_optional(prompt: &str) -> Result<Option<String>> {
         .context("reading input")?;
     let trimmed = line.trim();
     Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+}
+
+/// rustyline helper wiring filename completion into the path prompt. The other
+/// three helper traits are satisfied with their defaults — we only want Tab to
+/// complete filesystem paths.
+struct PathHelper {
+    completer: rustyline::completion::FilenameCompleter,
+}
+impl rustyline::completion::Completer for PathHelper {
+    type Candidate = rustyline::completion::Pair;
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        ctx: &rustyline::Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<Self::Candidate>)> {
+        self.completer.complete(line, pos, ctx)
+    }
+}
+impl rustyline::hint::Hinter for PathHelper {
+    type Hint = String;
+}
+impl rustyline::highlight::Highlighter for PathHelper {}
+impl rustyline::validate::Validator for PathHelper {}
+impl rustyline::Helper for PathHelper {}
+
+/// Expand a leading `~` (or `~/…`) against `$HOME`.
+fn expand_tilde(p: &str) -> PathBuf {
+    if p == "~" {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = p.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(p)
+}
+
+/// Turn a (possibly relative, possibly `~`-prefixed) path into an absolute one
+/// without requiring it to exist — the config stores absolute paths so a later
+/// `cd` on the host never changes where a project restores to.
+fn to_absolute(input: &str) -> Result<String> {
+    let expanded = expand_tilde(input);
+    let abs = std::path::absolute(&expanded)
+        .with_context(|| format!("resolving `{input}` to an absolute path"))?;
+    Ok(abs.to_string_lossy().into_owned())
+}
+
+/// Prompt for a filesystem path with Tab completion. Returns `None` when stdin
+/// is not a TTY (scripts/cron) or the user submits an empty line / cancels, so
+/// non-interactive callers keep failing fast instead of blocking on input.
+fn prompt_path(prompt: &str) -> Result<Option<String>> {
+    if !std::io::stdin().is_terminal() {
+        return Ok(None);
+    }
+    let mut editor: rustyline::Editor<PathHelper, rustyline::history::DefaultHistory> =
+        rustyline::Editor::new().context("initialising line editor")?;
+    editor.set_helper(Some(PathHelper {
+        completer: rustyline::completion::FilenameCompleter::new(),
+    }));
+    let line = match editor.readline(prompt) {
+        Ok(l) => l,
+        Err(rustyline::error::ReadlineError::Eof)
+        | Err(rustyline::error::ReadlineError::Interrupted) => return Ok(None),
+        Err(e) => return Err(e).context("reading path"),
+    };
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(to_absolute(trimmed)?))
+}
+
+/// Path for an operation's log under `state/logs`, stamped with a UNIX
+/// timestamp so successive runs don't clobber each other.
+fn op_log_path(root: &Path, op: &str, project: &str) -> PathBuf {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    root.join("state/logs")
+        .join(format!("{op}-{project}-{ts}.log"))
 }
 
 /// Interactive y/N confirmation on stdin.

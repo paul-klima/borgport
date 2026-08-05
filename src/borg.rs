@@ -9,9 +9,10 @@
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::fs;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use crate::config::{Cache, GlobalConfig};
 use crate::session;
@@ -177,6 +178,82 @@ fn run_borg(env: &[(String, String)], cwd: Option<&Path>, args: &[&str]) -> Resu
     Ok(out)
 }
 
+/// Run borg with its output streamed live to our stderr (so the user sees
+/// progress on long operations) and, when `log` is set, tee'd into a log file.
+///
+/// Unlike [`run_borg`], nothing is buffered until exit — `extract`/`create` can
+/// print per-file lines as they go. borg writes its `--list`/progress channel to
+/// stderr; we read it in raw chunks (not lines) so carriage-return progress
+/// updates stream immediately. In the log copy, `\r` becomes `\n` for readability.
+fn run_borg_streamed(
+    env: &[(String, String)],
+    cwd: Option<&Path>,
+    args: &[&str],
+    log: Option<&Path>,
+) -> Result<()> {
+    let mut cmd = Command::new("borg");
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.stdout(Stdio::inherit());
+    cmd.stderr(Stdio::piped());
+
+    let mut logfile = match log {
+        Some(p) => {
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).ok();
+            }
+            Some(
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)
+                    .with_context(|| format!("opening log {}", p.display()))?,
+            )
+        }
+        None => None,
+    };
+
+    let mut child = cmd
+        .spawn()
+        .context("failed to run `borg` (is borgbackup installed and on PATH?)")?;
+    let mut reader = child.stderr.take().expect("stderr was piped");
+    let mut err = std::io::stderr();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf).context("reading borg output")?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        let _ = err.write_all(chunk);
+        let _ = err.flush();
+        if let Some(f) = logfile.as_mut() {
+            let cleaned: Vec<u8> = chunk
+                .iter()
+                .map(|&b| if b == b'\r' { b'\n' } else { b })
+                .collect();
+            let _ = f.write_all(&cleaned);
+        }
+    }
+    let status = child.wait().context("waiting for borg")?;
+    if !status.success() {
+        bail!(
+            "borg {} failed (exit {})",
+            args.first().copied().unwrap_or(""),
+            status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".into())
+        );
+    }
+    Ok(())
+}
+
 /// Initialise a new keyfile-mode repo and return the generated keyfile
 /// contents (to be stored in the vault). The on-disk keyfile is removed.
 pub fn init_repo(
@@ -246,13 +323,21 @@ impl Borg {
         excludes: &[String],
         compression: &str,
         comment: Option<&str>,
+        log: Option<&Path>,
     ) -> Result<()> {
         let archive = format!(
             "{}::{{hostname}}-{{utcnow:%Y-%m-%dT%H:%M:%S.%f}}",
             self.repo_str()
         );
-        let mut args: Vec<String> =
-            vec!["create".into(), "--compression".into(), compression.into()];
+        // `--list --stats` streams per-file status and a closing summary so the
+        // user (and the log) get feedback during long backups.
+        let mut args: Vec<String> = vec![
+            "create".into(),
+            "--list".into(),
+            "--stats".into(),
+            "--compression".into(),
+            compression.into(),
+        ];
         for e in excludes {
             args.push("--exclude".into());
             args.push(e.clone());
@@ -264,16 +349,17 @@ impl Borg {
         args.push(archive);
         args.push(".".into());
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        run_borg(&self.env, Some(source), &refs)?;
+        run_borg_streamed(&self.env, Some(source), &refs, log)?;
         Ok(())
     }
 
     /// Extract an archive's contents into `into` (which becomes the content
-    /// root, since archives store paths relative to the source).
-    pub fn extract(&self, archive: &str, into: &Path) -> Result<()> {
+    /// root, since archives store paths relative to the source). Output is
+    /// streamed live (`--list`) and, when `log` is set, tee'd to a log file.
+    pub fn extract(&self, archive: &str, into: &Path, log: Option<&Path>) -> Result<()> {
         fs::create_dir_all(into).with_context(|| format!("creating {}", into.display()))?;
         let spec = format!("{}::{}", self.repo_str(), archive);
-        run_borg(&self.env, Some(into), &["extract", &spec])?;
+        run_borg_streamed(&self.env, Some(into), &["extract", "--list", &spec], log)?;
         Ok(())
     }
 
