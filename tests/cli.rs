@@ -1,76 +1,89 @@
-//! End-to-end CLI tests: drive the real `borgport` binary against isolated
-//! temporary "sticks". scrypt runs at a low work factor for speed, and each
-//! fixture gets its own XDG_RUNTIME_DIR so session files stay isolated and
-//! are cleaned up with the temp dir.
+//! End-to-end tests: drive the real `borgport` binary (and real borg) against
+//! throw-away sticks. Several PCs are simulated with BORGPORT_TEST_MACHINE_ID;
+//! scrypt runs at a low work factor; every fixture has its own runtime dir,
+//! so sessions never leak between tests.
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 const BIN: &str = env!("CARGO_BIN_EXE_borgport");
+const PW: &str = "correct horse";
 
-struct Fixture {
-    _dir: tempfile::TempDir,
+struct Stick {
+    dir: tempfile::TempDir,
     root: PathBuf,
-    runtime: PathBuf,
 }
 
-impl Fixture {
-    fn new() -> Self {
+impl Stick {
+    /// A fresh stick, set up from machine "A".
+    fn new() -> Stick {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("BACKUP");
-        let runtime = dir.path().join("run");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&runtime).unwrap();
-        Fixture {
-            _dir: dir,
-            root,
-            runtime,
-        }
+        fs::create_dir_all(dir.path().join("run")).unwrap();
+        let s = Stick {
+            root: dir.path().join("mnt/borgport"),
+            dir,
+        };
+        let o = s.raw(
+            "A",
+            &["setup", s.dir.path().join("mnt").to_str().unwrap()],
+            Some(PW),
+        );
+        assert!(o.status.success(), "setup failed: {}", err(&o));
+        s
     }
 
-    /// Base command with a clean, fast, isolated environment.
-    fn cmd(&self, args: &[&str]) -> Command {
+    fn path(&self, rel: &str) -> PathBuf {
+        self.dir.path().join(rel)
+    }
+
+    fn cmd(&self, machine: &str, args: &[&str], master: Option<&str>) -> Command {
         let mut c = Command::new(BIN);
-        c.args(args);
-        c.env("BORGPORT_SCRYPT_WORKFACTOR", "10");
-        c.env("XDG_RUNTIME_DIR", &self.runtime);
-        c.env_remove("BORGPORT_ROOT");
-        c.env_remove("BORGPORT_MASTER");
+        c.args(args)
+            .env("BORGPORT_SCRYPT_WORKFACTOR", "10")
+            .env("XDG_RUNTIME_DIR", self.dir.path().join("run"))
+            .env("HOME", self.dir.path())
+            .env("BORGPORT_TEST_MACHINE_ID", machine)
+            .env("BORGPORT_SETUP_SKIP_CHECKS", "1")
+            .env_remove("BORGPORT_MASTER")
+            .env_remove("BORGPORT_ROOT")
+            .stdin(Stdio::null());
+        if self.root.exists() {
+            c.env("BORGPORT_ROOT", &self.root);
+        }
+        if let Some(m) = master {
+            c.env("BORGPORT_MASTER", m);
+        }
         c
     }
 
-    fn run(&self, args: &[&str]) -> Output {
-        self.cmd(args).output().unwrap()
+    fn raw(&self, machine: &str, args: &[&str], master: Option<&str>) -> Output {
+        self.cmd(machine, args, master).output().unwrap()
     }
 
-    /// Run a command with the stick root (and optional master password) set.
-    fn run_in_stick(&self, args: &[&str], master: Option<&str>) -> Output {
-        let mut c = self.cmd(args);
-        c.env("BORGPORT_ROOT", &self.root);
-        if let Some(m) = master {
-            c.env("BORGPORT_MASTER", m);
-        }
-        c.output().unwrap()
+    /// Run as `machine` with the master password available.
+    fn on(&self, machine: &str, args: &[&str]) -> Output {
+        self.raw(machine, args, Some(PW))
     }
 
-    fn init(&self, master: &str) -> Output {
-        let mut c = self.cmd(&["init"]);
-        c.arg(&self.root);
-        c.env("BORGPORT_MASTER", master);
-        c.output().unwrap()
+    fn ok(&self, machine: &str, args: &[&str]) -> String {
+        let o = self.on(machine, args);
+        assert!(
+            o.status.success(),
+            "`{}` failed:\n{}\n{}",
+            args.join(" "),
+            out(&o),
+            err(&o)
+        );
+        out(&o)
     }
 
-    /// Run a stick command feeding `input` to stdin (for confirmations).
-    fn run_in_stick_stdin(&self, args: &[&str], master: Option<&str>, input: &str) -> Output {
+    fn with_stdin(&self, machine: &str, args: &[&str], input: &str) -> Output {
         use std::io::Write;
-        let mut c = self.cmd(args);
-        c.env("BORGPORT_ROOT", &self.root);
-        if let Some(m) = master {
-            c.env("BORGPORT_MASTER", m);
-        }
-        c.stdin(Stdio::piped());
-        c.stdout(Stdio::piped());
-        c.stderr(Stdio::piped());
+        let mut c = self.cmd(machine, args, Some(PW));
+        c.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let mut child = c.spawn().unwrap();
         child
             .stdin
@@ -81,825 +94,558 @@ impl Fixture {
         child.wait_with_output().unwrap()
     }
 
-    /// Create a source directory with one file, return its path as a string.
-    fn source_with_file(&self, dir: &str, file: &str, content: &str) -> String {
-        let d = self._dir.path().join(dir);
-        std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join(file), content).unwrap();
-        d.to_string_lossy().into_owned()
-    }
-
-    /// init is assumed done: create a project from a fresh source dir + back up.
-    fn prepare_backup(&self, name: &str, file: &str, content: &str) {
-        let src = self.source_with_file(&format!("{name}_src"), file, content);
-        let host = hostname();
-        assert!(self
-            .run_in_stick(
-                &["new-project", name, "--host", &format!("{host}={src}")],
-                Some("pw"),
-            )
-            .status
-            .success());
-        assert!(self.run_in_stick(&["backup", name], None).status.success());
+    /// Project `webapp` on machine A with a few files, saved once.
+    fn with_project(&self) -> PathBuf {
+        let p = self.path("a/webapp");
+        write(&p.join("src/main.rs"), "v1");
+        write(&p.join("README.md"), "readme");
+        write(&p.join("node_modules/dep/index.js"), "dep");
+        self.ok("A", &["project", "add", "webapp", p.to_str().unwrap()]);
+        self.ok("A", &["save", "webapp", "-m", "first"]);
+        p
     }
 }
 
-fn hostname() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .unwrap()
-        .trim()
-        .to_string()
+fn write(p: &Path, s: &str) {
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, s).unwrap();
 }
-
-fn stdout(o: &Output) -> String {
+fn read(p: &Path) -> String {
+    fs::read_to_string(p).unwrap()
+}
+fn out(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
-fn stderr(o: &Output) -> String {
+fn err(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
+// --- setup & basics ------------------------------------------------------
+
 #[test]
-fn init_creates_structure_and_vault() {
-    let f = Fixture::new();
-    let o = f.init("pw");
-    assert!(o.status.success(), "init failed: {}", stderr(&o));
-    for p in [
-        "config/config.toml",
-        "config/projects.toml",
-        "activate.sh",
-        ".borgport-root",
-        "data/vault.age",
+fn setup_creates_layout_and_refuses_twice() {
+    let s = Stick::new();
+    for f in [
+        "stick.toml",
+        "config.toml",
+        "projects.toml",
+        "machines.toml",
+        "vault.age",
+        "borgport",
     ] {
-        assert!(f.root.join(p).exists(), "missing {p}");
+        assert!(s.root.join(f).exists(), "{f} missing");
     }
-    let marker = std::fs::read_to_string(f.root.join(".borgport-root")).unwrap();
-    assert!(marker.contains("id ="), "marker has no id: {marker}");
+    let o = s.on("A", &["setup", s.root.to_str().unwrap()]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("already a borgport stick"));
 }
 
 #[test]
-fn init_refuses_to_overwrite_vault() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    let o = f.init("pw2");
-    assert!(!o.status.success(), "second init should fail");
+fn dashboard_and_help_without_project() {
+    let s = Stick::new();
+    assert!(s.ok("A", &[]).contains("No projects yet"));
+    let help = out(&Command::new(BIN).arg("--help").output().unwrap());
+    assert!(help.contains("Everyday use"));
+}
+
+#[test]
+fn locked_without_password_exits_4() {
+    let s = Stick::new();
+    s.with_project();
+    s.on("A", &["lock"]);
+    let o = s.raw("A", &["log", "webapp"], None);
+    assert_eq!(o.status.code(), Some(4), "{}", err(&o));
+    assert!(err(&o).contains("unlock"));
+}
+
+#[test]
+fn session_agent_serves_vault_and_locks() {
+    let s = Stick::new();
+    s.with_project();
+    s.ok("A", &["unlock"]);
+    // no password needed while unlocked
+    let o = s.raw("A", &["log", "webapp"], None);
+    assert!(o.status.success(), "{}", err(&o));
+    s.ok("A", &["lock"]);
+    assert_eq!(s.raw("A", &["log", "webapp"], None).status.code(), Some(4));
+}
+
+#[test]
+fn session_expires_when_idle() {
+    let s = Stick::new();
+    s.with_project();
+    let mut c = s.cmd("A", &["unlock"], Some(PW));
+    c.env("BORGPORT_TEST_IDLE_SECS", "1");
+    assert!(c.output().unwrap().status.success());
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    assert_eq!(s.raw("A", &["log", "webapp"], None).status.code(), Some(4));
+}
+
+#[test]
+fn wrong_password_is_clear() {
+    let s = Stick::new();
+    let o = s.raw("A", &["unlock"], Some("nope"));
+    assert!(!o.status.success());
+    assert!(err(&o).contains("wrong master password"));
+}
+
+#[test]
+fn config_typo_is_an_error() {
+    let s = Stick::new();
+    let cfg = s.root.join("config.toml");
+    fs::write(&cfg, read(&cfg).replace("cache = ", "cahce = ")).unwrap();
+    let o = s.on("A", &[]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("cahce"), "{}", err(&o));
+}
+
+// --- projects ------------------------------------------------------------
+
+#[test]
+fn project_add_stores_absolute_path_and_rejects_dangerous_ones() {
+    let s = Stick::new();
+    let p = s.path("work/proj");
+    fs::create_dir_all(&p).unwrap();
+    let o = s
+        .cmd("A", &["project", "add", "rel", "."], Some(PW))
+        .current_dir(&p)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(read(&s.root.join("projects.toml")).contains(p.to_str().unwrap()));
+    for bad in [
+        "/",
+        s.root.to_str().unwrap(),
+        s.dir.path().to_str().unwrap(),
+    ] {
+        let o = s.on("A", &["project", "add", "bad", bad]);
+        assert!(!o.status.success(), "{bad} accepted");
+    }
+}
+
+#[test]
+fn project_inferred_from_cwd_and_typo_suggestion() {
+    let s = Stick::new();
+    let p = s.with_project();
+    write(&p.join("src/main.rs"), "v2");
+    let o = s
+        .cmd("A", &["save"], Some(PW))
+        .current_dir(p.join("src"))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(out(&o).contains("saved `webapp` as #2"));
+    let o = s.on("A", &["log", "webap"]);
+    assert!(err(&o).contains("did you mean `webapp`"));
+}
+
+#[test]
+fn save_skips_unchanged_and_refuses_missing_folder() {
+    let s = Stick::new();
+    let p = s.with_project();
+    assert!(s.ok("A", &["save", "webapp"]).contains("nothing changed"));
+    fs::rename(&p, s.path("a/moved")).unwrap();
+    let o = s.on("A", &["save", "webapp"]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("project move"), "{}", err(&o));
+    s.ok(
+        "A",
+        &[
+            "project",
+            "move",
+            "webapp",
+            s.path("a/moved").to_str().unwrap(),
+        ],
+    );
+    assert!(s.ok("A", &["save", "webapp"]).contains("nothing changed"));
+}
+
+#[test]
+fn save_all_continues_after_a_failure() {
+    let s = Stick::new();
+    for n in ["aa", "bb"] {
+        write(&s.path(&format!("{n}/f")), n);
+        s.ok("A", &["project", "add", n, s.path(n).to_str().unwrap()]);
+    }
+    fs::remove_dir_all(s.path("aa")).unwrap();
+    let o = s.on("A", &["save", "--all"]);
+    assert!(!o.status.success());
     assert!(
-        stderr(&o).contains("vault already exists"),
-        "{}",
-        stderr(&o)
+        out(&o).contains("saved `bb` as #1"),
+        "bb must still be saved: {}",
+        out(&o)
+    );
+}
+
+// --- the transfer story --------------------------------------------------
+
+#[test]
+fn new_pc_gets_project_and_excluded_dirs_never_travel() {
+    let s = Stick::new();
+    s.with_project();
+    let o = s.on("B", &["get", "webapp"]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("--path"), "suggests --path: {}", err(&o));
+    let dest = s.path("b/webapp");
+    let o = s.ok("B", &["get", "webapp", "--path", dest.to_str().unwrap()]);
+    assert!(o.contains("npm install") || !dest.join("package.json").exists());
+    assert_eq!(read(&dest.join("src/main.rs")), "v1");
+    assert!(
+        !dest.join("node_modules").exists(),
+        "excluded dir must not be saved"
+    );
+    // remembered
+    assert!(s.ok("B", &["status", "webapp"]).contains("up to date"));
+}
+
+#[test]
+fn fast_forward_updates_and_applies_upstream_deletions() {
+    let s = Stick::new();
+    let a = s.with_project();
+    let b = s.path("b/webapp");
+    s.ok("B", &["get", "webapp", "--path", b.to_str().unwrap()]);
+    write(&b.join("node_modules/local/x.js"), "local deps");
+    write(&a.join("src/main.rs"), "v2");
+    fs::remove_file(a.join("README.md")).unwrap();
+    s.ok("A", &["save", "webapp"]);
+    assert!(s.ok("B", &["status", "webapp"]).contains("newer on stick"));
+    s.ok("B", &["get", "webapp"]);
+    assert_eq!(read(&b.join("src/main.rs")), "v2");
+    assert!(!b.join("README.md").exists(), "deleted on A → deleted on B");
+    assert_eq!(
+        read(&b.join("node_modules/local/x.js")),
+        "local deps",
+        "excluded files untouched"
     );
 }
 
 #[test]
-fn unlock_status_lock_cycle() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
+fn local_changes_block_get_until_user_chooses() {
+    let s = Stick::new();
+    let a = s.with_project();
+    let b = s.path("b/webapp");
+    s.ok("B", &["get", "webapp", "--path", b.to_str().unwrap()]);
+    write(&a.join("src/main.rs"), "from A");
+    s.ok("A", &["save", "webapp"]);
+    write(&b.join("src/main.rs"), "from B");
+    assert!(s.ok("B", &["status", "webapp"]).contains("diverged"));
 
-    let o = f.run_in_stick(&["unlock"], Some("pw"));
-    assert!(o.status.success(), "unlock failed: {}", stderr(&o));
+    let o = s.on("B", &["get", "webapp"]);
+    assert_eq!(o.status.code(), Some(3));
+    assert!(out(&o).contains("--save-first"));
+    assert_eq!(read(&b.join("src/main.rs")), "from B", "nothing changed");
 
-    let o = f.run_in_stick(&["status"], None);
-    assert!(stdout(&o).contains("unlocked"), "status: {}", stdout(&o));
-
-    let o = f.run_in_stick(&["lock"], None);
-    assert!(o.status.success());
-
-    let o = f.run_in_stick(&["status"], None);
-    assert!(
-        stdout(&o).contains("session: locked"),
-        "status: {}",
-        stdout(&o)
-    );
+    let o = s.ok("B", &["get", "webapp", "--save-first"]);
+    assert!(o.contains("parked"));
+    assert_eq!(read(&b.join("src/main.rs")), "from A");
+    // the parked version is not "latest" for A
+    assert!(s.ok("A", &["status", "webapp"]).contains("up to date"));
+    let log = s.ok("B", &["log", "webapp"]);
+    assert!(log.contains("(parked)"));
 }
 
 #[test]
-fn change_password_reencrypts_vault() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
+fn overwrite_takes_safety_version_and_undo_restores() {
+    let s = Stick::new();
+    let a = s.with_project();
+    let b = s.path("b/webapp");
+    s.ok("B", &["get", "webapp", "--path", b.to_str().unwrap()]);
+    write(&a.join("src/main.rs"), "from A");
+    s.ok("A", &["save", "webapp"]);
+    write(&b.join("src/main.rs"), "precious local");
+    let o = s.ok("B", &["get", "webapp", "--overwrite"]);
+    assert!(o.contains("safety version"), "{o}");
+    assert_eq!(read(&b.join("src/main.rs")), "from A");
+    s.ok("B", &["undo", "webapp"]);
+    assert_eq!(read(&b.join("src/main.rs")), "precious local");
+}
 
-    // Change master pw -> pw2 (old via BORGPORT_MASTER, new via BORGPORT_NEW_MASTER).
-    let mut c = f.cmd(&["change-password"]);
-    c.env("BORGPORT_ROOT", &f.root);
-    c.env("BORGPORT_MASTER", "pw");
-    c.env("BORGPORT_NEW_MASTER", "pw2");
+#[test]
+fn untracked_local_files_are_offered_not_deleted() {
+    let s = Stick::new();
+    let a = s.with_project();
+    let b = s.path("b/webapp");
+    s.ok("B", &["get", "webapp", "--path", b.to_str().unwrap()]);
+    write(&b.join("notes.txt"), "mine");
+    write(&a.join("src/main.rs"), "v2");
+    s.ok("A", &["save", "webapp"]);
+    // non-interactive: kept and listed
+    let o = s.on("B", &["get", "webapp"]);
+    assert!(out(&o).contains("notes.txt"));
+    assert!(b.join("notes.txt").exists());
+    assert_eq!(read(&b.join("src/main.rs")), "v2");
+    // explicit: deleted, but a safety version exists
+    write(&a.join("src/main.rs"), "v3");
+    s.ok("A", &["save", "webapp"]);
+    let o = s.ok("B", &["get", "webapp", "--delete-extra"]);
+    assert!(!b.join("notes.txt").exists());
+    assert!(o.contains("safety version"), "{o}");
+}
+
+#[test]
+fn get_to_scratch_dir_and_denylist() {
+    let s = Stick::new();
+    s.with_project();
+    let o = s.on("A", &["get", "webapp", "--to", "/"]);
+    assert!(!o.status.success());
+    let o = s.on(
+        "A",
+        &["get", "webapp", "--to", s.root.join("x").to_str().unwrap()],
+    );
+    assert!(!o.status.success(), "inside the stick refused");
+    let side = s.path("side");
+    s.ok(
+        "A",
+        &["get", "webapp", "#1", "--to", side.to_str().unwrap()],
+    );
+    assert_eq!(read(&side.join("src/main.rs")), "v1");
+}
+
+#[test]
+fn single_file_get() {
+    let s = Stick::new();
+    let a = s.with_project();
+    write(&a.join("src/main.rs"), "broken");
+    write(&a.join("README.md"), "keep my readme edit");
+    s.ok(
+        "A",
+        &["get", "webapp", "#1", "--overwrite", "--", "src/main.rs"],
+    );
+    assert_eq!(read(&a.join("src/main.rs")), "v1");
+    assert_eq!(read(&a.join("README.md")), "keep my readme edit");
+}
+
+#[test]
+fn interrupted_get_resumes() {
+    let s = Stick::new();
+    let a = s.path("a/many");
+    for i in 0..6 {
+        write(&a.join(format!("f{i}")), "old");
+    }
+    s.ok("A", &["project", "add", "many", a.to_str().unwrap()]);
+    s.ok("A", &["save", "many"]);
+    let b = s.path("b/many");
+    s.ok("B", &["get", "many", "--path", b.to_str().unwrap()]);
+    for i in 0..6 {
+        write(&a.join(format!("f{i}")), "new");
+    }
+    s.ok("A", &["save", "many"]);
+    let mut c = s.cmd("B", &["get", "many"], Some(PW));
+    c.env("BORGPORT_TEST_FAIL_AFTER", "3");
     let o = c.output().unwrap();
-    assert!(o.status.success(), "change-password failed: {}", stderr(&o));
+    assert_eq!(o.status.code(), Some(99), "simulated crash");
+    assert!(s.ok("B", &["status", "many"]).contains("get interrupted"));
+    let o = s.on("B", &["get", "many"]);
+    assert!(err(&o).contains("--resume"));
+    s.ok("B", &["get", "many", "--resume"]);
+    for i in 0..6 {
+        assert_eq!(read(&b.join(format!("f{i}"))), "new");
+    }
+    assert!(s.ok("B", &["status", "many"]).contains("up to date"));
+}
 
-    // Old password no longer unlocks; new one does.
-    let o = f.run_in_stick(&["unlock"], Some("pw"));
-    assert!(!o.status.success(), "old password must stop working");
-    let o = f.run_in_stick(&["unlock"], Some("pw2"));
+#[test]
+fn fifo_and_symlinks_survive_round_trip() {
+    let s = Stick::new();
+    let a = s.path("a/odd");
+    write(&a.join("file with space.txt"), "x");
+    std::os::unix::fs::symlink("file with space.txt", a.join("link")).unwrap();
+    std::os::unix::fs::symlink("missing", a.join("dangling")).unwrap();
+    let st = Command::new("mkfifo").arg(a.join("pipe")).status().unwrap();
+    assert!(st.success());
+    s.ok("A", &["project", "add", "odd", a.to_str().unwrap()]);
+    s.ok("A", &["save", "odd"]);
+    s.ok("A", &["status", "odd"]); // must not hang on the fifo
+    let b = s.path("b/odd");
+    s.ok("B", &["get", "odd", "--path", b.to_str().unwrap()]);
+    assert_eq!(
+        fs::read_link(b.join("link")).unwrap(),
+        PathBuf::from("file with space.txt")
+    );
+    assert_eq!(
+        fs::read_link(b.join("dangling")).unwrap(),
+        PathBuf::from("missing")
+    );
+}
+
+#[test]
+fn git_new_commit_counts_as_local_change() {
+    let s = Stick::new();
+    let a = s.path("a/repo");
+    write(&a.join(".git/HEAD"), "ref: refs/heads/main\n");
+    write(&a.join(".git/refs/heads/main"), "aaaa\n");
+    write(&a.join(".git/index"), "idx1");
+    write(&a.join("code.rs"), "1");
+    s.ok("A", &["project", "add", "repo", a.to_str().unwrap()]);
+    s.ok("A", &["save", "repo"]);
+    // index churn alone is noise
+    write(&a.join(".git/index"), "idx2");
+    assert!(s.ok("A", &["status", "repo"]).contains("up to date"));
+    // a new commit is a change
+    write(&a.join(".git/refs/heads/main"), "bbbb\n");
+    let st = s.ok("A", &["status", "repo"]);
+    assert!(st.contains("changed here") && st.contains("git"), "{st}");
+}
+
+// --- history, diff, maintenance -----------------------------------------
+
+#[test]
+fn log_shows_machines_and_positions_diff_shows_changes() {
+    let s = Stick::new();
+    let a = s.with_project();
+    write(&a.join("src/main.rs"), "v2");
+    write(&a.join("NEW.md"), "n");
+    s.ok("A", &["save", "webapp", "-m", "second"]);
+    let log = s.ok("A", &["log", "webapp"]);
     assert!(
-        o.status.success(),
-        "new password should unlock: {}",
-        stderr(&o)
+        log.contains("#2") && log.contains("second") && log.contains("this PC"),
+        "{log}"
     );
-}
-
-#[test]
-fn unlock_wrong_password_fails() {
-    let f = Fixture::new();
-    assert!(f.init("right").status.success());
-    let o = f.run_in_stick(&["unlock"], Some("wrong"));
-    assert!(!o.status.success(), "unlock with wrong pw should fail");
-    assert!(stderr(&o).contains("decryption failed"), "{}", stderr(&o));
-}
-
-#[test]
-fn list_projects_empty_after_init() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    let o = f.run_in_stick(&["list-projects"], None);
-    assert!(o.status.success(), "{}", stderr(&o));
-    assert!(stdout(&o).contains("no projects"), "{}", stdout(&o));
-}
-
-#[test]
-fn doctor_reports_tool_versions() {
-    let f = Fixture::new();
-    let o = f.run(&["doctor"]);
-    assert!(o.status.success());
-    let s = stdout(&o);
-    assert!(s.contains("borgport"), "{s}");
-    assert!(s.contains("borg"), "{s}");
-}
-
-#[test]
-fn completion_bash_generates_script() {
-    let f = Fixture::new();
-    let o = f.run(&["completion", "bash"]);
-    assert!(o.status.success());
-    assert!(stdout(&o).contains("_borgport"), "{}", stdout(&o));
-}
-
-#[test]
-fn commands_require_stick_root() {
-    let f = Fixture::new();
-    let o = f.run(&["status"]);
-    assert!(!o.status.success(), "status without root should fail");
-    assert!(stderr(&o).contains("BORGPORT_ROOT"), "{}", stderr(&o));
-}
-
-#[test]
-fn new_project_backup_list_flow() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    let src = f.source_with_file("proj_a", "hello.txt", "hello world");
-    let host = hostname();
-
-    let o = f.run_in_stick(
-        &[
-            "new-project",
-            "projekt-a",
-            "--host",
-            &format!("{host}={src}"),
-        ],
-        Some("pw"),
+    let d = s.ok("A", &["diff", "webapp", "#1", "#2"]);
+    assert!(d.contains("+ NEW.md") && d.contains("~ src/main.rs"), "{d}");
+    write(&a.join("src/main.rs"), "v3");
+    let d = s.ok("A", &["diff", "webapp"]);
+    assert!(
+        d.contains("~ src/main.rs") && d.contains("this folder"),
+        "{d}"
     );
-    assert!(o.status.success(), "new-project failed: {}", stderr(&o));
-
-    // Repo + config were created.
-    assert!(f.root.join("data/repos/projekt-a").is_dir());
-    let projects = std::fs::read_to_string(f.root.join("config/projects.toml")).unwrap();
-    assert!(projects.contains("projekt-a"), "{projects}");
-
-    // backup uses the session refreshed by new-project (no re-unlock).
-    let o = f.run_in_stick(&["backup", "projekt-a"], None);
-    assert!(o.status.success(), "backup failed: {}", stderr(&o));
-
-    // list-versions shows exactly one archive named <host>-<time>.
-    let o = f.run_in_stick(&["list-versions", "projekt-a"], None);
-    assert!(o.status.success(), "list-versions failed: {}", stderr(&o));
-    let out = stdout(&o);
-    assert!(out.contains(&host), "archive should carry hostname: {out}");
-    assert!(out.lines().count() >= 2, "expected a version row: {out}");
+    let j = s.ok("A", &["log", "webapp", "--json"]);
+    assert!(j.trim_start().starts_with('['));
 }
 
 #[test]
-fn backup_unknown_project_fails() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    // establish a session
-    assert!(f.run_in_stick(&["unlock"], Some("pw")).status.success());
-    let o = f.run_in_stick(&["backup", "does-not-exist"], None);
+fn cleanup_dry_run_and_drop_respect_protection() {
+    let s = Stick::new();
+    let a = s.with_project();
+    write(&a.join("src/main.rs"), "v2");
+    s.ok("A", &["save", "webapp"]);
+    // nothing old enough to clean
+    assert!(s
+        .ok("A", &["cleanup", "--dry-run"])
+        .contains("nothing to clean"));
+    // #2 is this PC's base → protected
+    let o = s.on("A", &["drop", "webapp", "#2"]);
     assert!(!o.status.success());
-    assert!(stderr(&o).contains("unknown project"), "{}", stderr(&o));
+    // #1 can go, after typing the name
+    let o = s.with_stdin("A", &["drop", "webapp", "#1"], "webapp\n");
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(!s.ok("A", &["log", "webapp"]).contains("#1 "));
+    // wrong token: declined
+    let o = s.with_stdin("A", &["project", "delete", "webapp"], "nope\n");
+    assert_eq!(o.status.code(), Some(3));
 }
 
 #[test]
-fn list_versions_locked_fails() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    let src = f.source_with_file("proj_b", "f.txt", "data");
-    let host = hostname();
-    assert!(f
-        .run_in_stick(
-            &[
-                "new-project",
-                "projekt-b",
-                "--host",
-                &format!("{host}={src}")
-            ],
-            Some("pw"),
-        )
-        .status
-        .success());
-    // lock, then a session-requiring command must fail
-    assert!(f.run_in_stick(&["lock"], None).status.success());
-    let o = f.run_in_stick(&["list-versions", "projekt-b"], None);
+fn concurrent_saves_are_serialised() {
+    let s = Stick::new();
+    for n in ["p1", "p2"] {
+        write(&s.path(&format!("{n}/f")), n);
+        s.ok("A", &["project", "add", n, s.path(n).to_str().unwrap()]);
+    }
+    let c1 = s.cmd("A", &["save", "p1"], Some(PW)).spawn().unwrap();
+    let c2 = s.cmd("A", &["save", "p2"], Some(PW)).spawn().unwrap();
+    assert!(c1.wait_with_output().unwrap().status.success());
+    assert!(c2.wait_with_output().unwrap().status.success());
+    s.ok("A", &["validate"]);
+    assert!(s.ok("A", &["log", "p1"]).contains("#1"));
+    assert!(s.ok("A", &["log", "p2"]).contains("#1"));
+}
+
+#[test]
+fn space_check_validate() {
+    let s = Stick::new();
+    s.with_project();
+    assert!(s.ok("A", &["space"]).contains("webapp"));
+    assert!(s.ok("A", &["check"]).contains("all good"));
+    assert!(s.ok("A", &["validate"]).contains("consistent"));
+}
+
+#[test]
+fn excludes_managed_from_cli() {
+    let s = Stick::new();
+    let a = s.with_project();
+    write(&a.join("dist/bundle.js"), "b");
+    write(&a.join("target/keep.txt"), "t");
+    s.ok("A", &["project", "exclude", "add", "webapp", "**/dist"]);
+    s.ok("A", &["project", "exclude", "rm", "webapp", "**/target"]);
+    let l = s.ok("A", &["project", "exclude", "list", "webapp"]);
+    assert!(l.contains("**/dist") && l.contains("switched off"));
+    s.ok("A", &["save", "webapp"]);
+    let b = s.path("b/webapp");
+    s.ok("B", &["get", "webapp", "--path", b.to_str().unwrap()]);
+    assert!(!b.join("dist").exists());
+    assert!(b.join("target/keep.txt").exists());
+}
+
+// --- second copy ---------------------------------------------------------
+
+#[test]
+fn clone_is_read_only_until_promoted() {
+    let s = Stick::new();
+    s.with_project();
+    let copy = s.path("nas");
+    assert!(s
+        .ok("A", &["stick", "clone", copy.to_str().unwrap()])
+        .contains("copy ready"));
+    let replica = copy.join("borgport");
+    let on_replica = |args: &[&str], input: Option<&str>| {
+        let mut c = s.cmd("A", args, Some(PW));
+        c.env("BORGPORT_ROOT", &replica);
+        if let Some(i) = input {
+            use std::io::Write;
+            c.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut ch = c.spawn().unwrap();
+            ch.stdin.take().unwrap().write_all(i.as_bytes()).unwrap();
+            return ch.wait_with_output().unwrap();
+        }
+        c.output().unwrap()
+    };
+    let o = on_replica(&["save", "webapp", "--force"], None);
     assert!(!o.status.success());
-    assert!(stderr(&o).contains("unlock"), "{}", stderr(&o));
-}
-
-#[test]
-fn new_project_rejects_bad_name() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    let o = f.run_in_stick(&["new-project", "../evil"], Some("pw"));
+    assert!(err(&o).contains("replica"));
+    assert!(on_replica(&["log", "webapp"], None).status.success());
+    let o = on_replica(&["stick", "promote"], Some("y\n"));
+    assert!(o.status.success(), "{}", err(&o));
+    // the old primary may not overwrite the promoted copy
+    let o = s.on("A", &["stick", "clone", copy.to_str().unwrap()]);
     assert!(!o.status.success());
-    assert!(
-        stderr(&o).contains("invalid project name"),
-        "{}",
-        stderr(&o)
-    );
 }
 
 #[test]
-fn restore_transfer_to_new_target() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    f.prepare_backup("proj", "hello.txt", "hello world");
-
-    // Restore to a different path than the source (transfer semantics).
-    let target = f._dir.path().join("restored");
-    let o = f.run_in_stick(
-        &[
-            "restore",
-            "proj",
-            "--target",
-            target.to_str().unwrap(),
-            "--force",
-        ],
-        None,
-    );
-    assert!(o.status.success(), "restore failed: {}", stderr(&o));
-    let got = std::fs::read_to_string(target.join("hello.txt")).unwrap();
-    assert_eq!(got, "hello world");
+fn eject_without_unmount_locks() {
+    let s = Stick::new();
+    s.with_project();
+    s.ok("A", &["unlock"]);
+    let mut c = s.cmd("A", &["eject"], Some(PW));
+    c.env("BORGPORT_TEST_NO_UNMOUNT", "1").current_dir("/");
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(s.raw("A", &["log", "webapp"], None).status.code(), Some(4));
 }
 
 #[test]
-fn restore_to_missing_path_skips_diff_and_logs() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    f.prepare_backup("proj", "hello.txt", "hello world");
-
-    // Destination does not exist and no --force: the diff preview must be
-    // skipped (no confirmation prompt to hang on) and the restore must apply.
-    let target = f._dir.path().join("fresh");
-    let o = f.run_in_stick(
-        &["restore", "proj", "--target", target.to_str().unwrap()],
-        None,
-    );
-    assert!(o.status.success(), "restore failed: {}", stderr(&o));
-    assert!(
-        stdout(&o).contains("skipping diff preview"),
-        "should announce skip: {}",
-        stdout(&o)
-    );
-    assert_eq!(
-        std::fs::read_to_string(target.join("hello.txt")).unwrap(),
-        "hello world"
-    );
-
-    // A restore log was written under state/logs.
-    let logs: Vec<_> = std::fs::read_dir(f.root.join("state/logs"))
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with("restore-proj-"))
-        .collect();
-    assert!(!logs.is_empty(), "expected a restore log file");
+fn old_layout_is_refused_clearly() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join(".borgport-root"), "id = \"x\"\n").unwrap();
+    let o = Command::new(BIN)
+        .arg("status")
+        .env("BORGPORT_ROOT", t.path())
+        .env("XDG_RUNTIME_DIR", t.path())
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(err(&o).contains("0.3"), "{}", err(&o));
 }
 
 #[test]
-fn restore_without_path_non_tty_fails_fast() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    // Back up from an explicit source, then drop this host's path so restore
-    // has no configured destination. With stdin not a TTY, it must not block on
-    // the path prompt — it fails fast with guidance.
-    f.prepare_backup("proj", "hello.txt", "hi");
-    let host = hostname();
-    assert!(f
-        .run_in_stick(&["edit-project", "proj", "--remove-host", &host], None)
-        .status
-        .success());
-
-    let o = f.run_in_stick(&["restore", "proj"], None);
-    assert!(!o.status.success(), "restore without a path should fail");
-    assert!(stderr(&o).contains("has no path on host"), "{}", stderr(&o));
-}
-
-#[test]
-fn restore_abort_leaves_target_untouched() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    f.prepare_backup("proj", "hello.txt", "NEW content");
-
-    let target = f._dir.path().join("dest");
-    std::fs::create_dir_all(&target).unwrap();
-    std::fs::write(target.join("hello.txt"), "OLD content").unwrap();
-
-    // builtin diff, answer "n" -> abort, nothing changed.
-    let o = f.run_in_stick_stdin(
-        &[
-            "restore",
-            "proj",
-            "--target",
-            target.to_str().unwrap(),
-            "--tool",
-            "builtin",
-        ],
-        None,
-        "n\n",
-    );
-    assert!(o.status.success(), "{}", stderr(&o));
-    assert!(stdout(&o).contains("aborted"), "{}", stdout(&o));
-    assert!(
-        stdout(&o).contains("hello.txt"),
-        "diff should list the file"
-    );
-    assert_eq!(
-        std::fs::read_to_string(target.join("hello.txt")).unwrap(),
-        "OLD content"
-    );
-}
-
-/// Read-only files in the target used to abort a restore with EACCES: the copy
-/// truncated them in place instead of replacing them. They are not an edge case
-/// — every `.git` directory is full of them (loose objects and packs are 0444).
-#[test]
-fn restore_replaces_read_only_files_in_target() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    // A read-only file inside a read-only directory, as git lays them out.
-    let src = f._dir.path().join("ro_src");
-    std::fs::create_dir_all(src.join("objects/ab")).unwrap();
-    std::fs::write(src.join("objects/ab/obj"), "NEW").unwrap();
-    std::fs::set_permissions(src.join("objects/ab/obj"), PermissionsExt::from_mode(0o444)).unwrap();
-    std::fs::set_permissions(src.join("objects/ab"), PermissionsExt::from_mode(0o555)).unwrap();
-    let host = hostname();
-    assert!(f
-        .run_in_stick(
-            &[
-                "new-project",
-                "ro",
-                "--host",
-                &format!("{host}={}", src.to_str().unwrap()),
-            ],
-            Some("pw"),
-        )
-        .status
-        .success());
-    assert!(f.run_in_stick(&["backup", "ro"], None).status.success());
-
-    // Same layout in the target, but with stale content.
-    let target = f._dir.path().join("ro_dest");
-    std::fs::create_dir_all(target.join("objects/ab")).unwrap();
-    std::fs::write(target.join("objects/ab/obj"), "OLD").unwrap();
-    std::fs::set_permissions(
-        target.join("objects/ab/obj"),
-        PermissionsExt::from_mode(0o444),
-    )
-    .unwrap();
-    std::fs::set_permissions(target.join("objects/ab"), PermissionsExt::from_mode(0o555)).unwrap();
-
-    // No --force, so this goes through the diff preview and the copy.
-    let o = f.run_in_stick_stdin(
-        &[
-            "restore",
-            "ro",
-            "--target",
-            target.to_str().unwrap(),
-            "--tool",
-            "builtin",
-        ],
-        None,
-        "y\n",
-    );
-    assert!(o.status.success(), "{}", stderr(&o));
-    assert_eq!(
-        std::fs::read_to_string(target.join("objects/ab/obj")).unwrap(),
-        "NEW"
-    );
-
-    // Leave nothing behind that the temp dir cannot clean up.
-    std::fs::set_permissions(target.join("objects/ab"), PermissionsExt::from_mode(0o755)).unwrap();
-    std::fs::set_permissions(src.join("objects/ab"), PermissionsExt::from_mode(0o755)).unwrap();
-}
-
-/// `--force --mirror` over a populated target: extraneous entries go, read-only
-/// ones are replaced, and no staging tree is left behind.
-#[test]
-fn restore_force_mirror_replaces_read_only_files() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    f.prepare_backup("proj", "keep.txt", "NEW");
-
-    let target = f._dir.path().join("fm_dest");
-    std::fs::create_dir_all(target.join("stale_dir")).unwrap();
-    std::fs::write(target.join("keep.txt"), "OLD").unwrap();
-    std::fs::set_permissions(target.join("keep.txt"), PermissionsExt::from_mode(0o444)).unwrap();
-    std::fs::write(target.join("stale_dir/x"), "x").unwrap();
-
-    let o = f.run_in_stick(
-        &[
-            "restore",
-            "proj",
-            "--target",
-            target.to_str().unwrap(),
-            "--force",
-            "--mirror",
-        ],
-        None,
-    );
-    assert!(o.status.success(), "{}", stderr(&o));
-    assert_eq!(
-        std::fs::read_to_string(target.join("keep.txt")).unwrap(),
-        "NEW"
-    );
-    assert!(
-        !target.join("stale_dir").exists(),
-        "mirror should delete extraneous directories"
-    );
-    assert!(
-        !f.root.join("state/restore/proj").exists(),
-        "no staging tree when nothing has to be diffed"
-    );
-}
-
-#[test]
-fn diff_between_versions_shows_change() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    let src = f.source_with_file("d_src", "f.txt", "one");
-    let host = hostname();
-    assert!(f
-        .run_in_stick(
-            &["new-project", "d", "--host", &format!("{host}={src}")],
-            Some("pw"),
-        )
-        .status
-        .success());
-    assert!(f.run_in_stick(&["backup", "d"], None).status.success());
-    std::fs::write(format!("{src}/f.txt"), "two, changed").unwrap();
-    assert!(f.run_in_stick(&["backup", "d"], None).status.success());
-
-    let o = f.run_in_stick(&["diff", "d", "1", "2"], None);
-    assert!(o.status.success(), "diff failed: {}", stderr(&o));
-    assert!(
-        stdout(&o).contains("f.txt"),
-        "diff should mention the file: {}",
-        stdout(&o)
-    );
-}
-
-#[test]
-fn backup_all_backs_up_current_host_projects() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    f.prepare_backup("proj", "f.txt", "x");
-    let o = f.run_in_stick(&["backup", "--all"], None);
-    assert!(o.status.success(), "backup --all failed: {}", stderr(&o));
-    assert!(stdout(&o).contains("backed up"), "{}", stdout(&o));
-}
-
-#[test]
-fn man_page_is_roff() {
-    let f = Fixture::new();
-    let o = f.run(&["man"]);
-    assert!(o.status.success());
-    let s = stdout(&o);
-    assert!(s.contains(".TH"), "not roff: {s}");
-    assert!(s.contains("borgport"), "{s}");
-}
-
-#[test]
-fn snapshot_meta_creates_meta_repo() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    let o = f.run_in_stick(&["snapshot-meta"], None);
-    assert!(o.status.success(), "snapshot-meta failed: {}", stderr(&o));
-    assert!(
-        f.root.join("data/repos/_meta").is_dir(),
-        "_meta repo should exist"
-    );
-}
-
-#[test]
-fn export_meta_writes_tarball_with_vault() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    let dest = f._dir.path().join("meta.tar.gz");
-    let o = f.run_in_stick(&["export-meta", dest.to_str().unwrap()], None);
-    assert!(o.status.success(), "export-meta failed: {}", stderr(&o));
-    assert!(dest.exists(), "tarball should exist");
-    let listing = Command::new("tar").arg("tzf").arg(&dest).output().unwrap();
-    let names = String::from_utf8_lossy(&listing.stdout);
-    assert!(
-        names.contains("data/vault.age"),
-        "tar missing vault: {names}"
-    );
-    assert!(names.contains("config"), "tar missing config: {names}");
-}
-
-#[test]
-fn prune_keeps_last_per_policy() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    f.prepare_backup("proj", "f.txt", "v1");
-    assert!(f.run_in_stick(&["backup", "proj"], None).status.success());
-    assert!(f.run_in_stick(&["backup", "proj"], None).status.success());
-
-    // retention: keep only the newest version
-    std::fs::write(
-        f.root.join("config/config.toml"),
-        "[defaults]\nkeep = { last = 1 }\n",
-    )
-    .unwrap();
-
-    let o = f.run_in_stick_stdin(&["prune", "proj"], Some("pw"), "proj\n");
-    assert!(o.status.success(), "prune failed: {}", stderr(&o));
-
-    let o = f.run_in_stick(&["list-versions", "proj"], None);
-    // header line + exactly one version row
-    assert_eq!(
-        stdout(&o).lines().count(),
-        2,
-        "expected 1 version: {}",
-        stdout(&o)
-    );
-}
-
-#[test]
-fn delete_version_removes_one() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    f.prepare_backup("proj", "f.txt", "v1");
-    assert!(f.run_in_stick(&["backup", "proj"], None).status.success());
-
-    let o = f.run_in_stick_stdin(&["delete-version", "proj", "1"], Some("pw"), "proj\n");
-    assert!(o.status.success(), "delete-version failed: {}", stderr(&o));
-    let o = f.run_in_stick(&["list-versions", "proj"], None);
-    assert_eq!(
-        stdout(&o).lines().count(),
-        2,
-        "expected 1 left: {}",
-        stdout(&o)
-    );
-}
-
-#[test]
-fn delete_project_removes_repo_and_config() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    f.prepare_backup("proj", "f.txt", "v1");
-
-    let o = f.run_in_stick_stdin(&["delete-project", "proj"], Some("pw"), "proj\n");
-    assert!(o.status.success(), "delete-project failed: {}", stderr(&o));
-    assert!(
-        !f.root.join("data/repos/proj").exists(),
-        "repo should be gone"
-    );
-    let cfg = std::fs::read_to_string(f.root.join("config/projects.toml")).unwrap();
-    assert!(
-        !cfg.contains("[projects.proj]"),
-        "config entry should be gone: {cfg}"
-    );
-}
-
-#[test]
-fn compact_succeeds() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    f.prepare_backup("proj", "f.txt", "v1");
-    let o = f.run_in_stick_stdin(&["compact", "proj"], Some("pw"), "proj\n");
-    assert!(o.status.success(), "compact failed: {}", stderr(&o));
-    assert!(stdout(&o).contains("compacted"), "{}", stdout(&o));
-}
-
-#[test]
-fn destructive_wrong_token_aborts() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    f.prepare_backup("proj", "f.txt", "v1");
-
-    let o = f.run_in_stick_stdin(&["delete-project", "proj"], Some("pw"), "WRONG\n");
-    assert!(!o.status.success(), "wrong token must abort");
-    assert!(
-        stderr(&o).contains("confirmation did not match"),
-        "{}",
-        stderr(&o)
-    );
-    assert!(
-        f.root.join("data/repos/proj").exists(),
-        "repo must survive an aborted delete"
-    );
-}
-
-#[test]
-fn destructive_wrong_master_fails() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    f.prepare_backup("proj", "f.txt", "v1");
-
-    let o = f.run_in_stick_stdin(&["delete-project", "proj"], Some("WRONGPW"), "proj\n");
-    assert!(!o.status.success(), "wrong master must abort");
-    assert!(f.root.join("data/repos/proj").exists(), "repo must survive");
-}
-
-#[test]
-fn new_project_with_path_sets_current_host() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    let src = f.source_with_file("np_src", "f.txt", "hi");
-    // --path shorthand sets the current host's path directly.
-    let o = f.run_in_stick(&["new-project", "np", "--path", &src], Some("pw"));
-    assert!(
-        o.status.success(),
-        "new-project --path failed: {}",
-        stderr(&o)
-    );
-    let o = f.run_in_stick(&["list-projects"], None);
-    assert!(
-        stdout(&o).contains(&src),
-        "path should be set: {}",
-        stdout(&o)
-    );
-    // backup works immediately (no edit-project needed)
-    assert!(f.run_in_stick(&["backup", "np"], None).status.success());
-}
-
-#[test]
-fn edit_project_path_shortcut() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    // create with pending path, then set it via --path
-    assert!(f
-        .run_in_stick(&["new-project", "np"], Some("pw"))
-        .status
-        .success());
-    let src = f.source_with_file("np2_src", "f.txt", "hi");
-    let o = f.run_in_stick(&["edit-project", "np", "--path", &src], None);
-    assert!(o.status.success(), "edit --path failed: {}", stderr(&o));
-    let o = f.run_in_stick(&["list-projects"], None);
-    assert!(stdout(&o).contains(&src), "{}", stdout(&o));
-}
-
-#[test]
-fn edit_project_without_changes_errors() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    assert!(f
-        .run_in_stick(&["new-project", "np"], Some("pw"))
-        .status
-        .success());
-    let o = f.run_in_stick(&["edit-project", "np"], None);
-    assert!(!o.status.success(), "no-op edit should fail");
-    assert!(stderr(&o).contains("nothing to change"), "{}", stderr(&o));
-}
-
-#[test]
-fn edit_project_add_remove_host() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    f.prepare_backup("proj", "f.txt", "x");
-    let host = hostname();
-    let o = f.run_in_stick(
-        &[
-            "edit-project",
-            "proj",
-            "--add-host",
-            "nas=/srv/proj",
-            "--remove-host",
-            &host,
-        ],
-        None,
-    );
-    assert!(o.status.success(), "{}", stderr(&o));
-    let cfg = std::fs::read_to_string(f.root.join("config/projects.toml")).unwrap();
-    assert!(cfg.contains("nas"), "added host missing: {cfg}");
-    assert!(cfg.contains("/srv/proj"), "added path missing: {cfg}");
-    assert!(!cfg.contains(&host), "removed host should be gone: {cfg}");
-}
-
-#[test]
-fn archive_project_excluded_from_all() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    f.prepare_backup("proj", "f.txt", "x");
-    assert!(f
-        .run_in_stick(&["archive-project", "proj"], None)
-        .status
-        .success());
-    let cfg = std::fs::read_to_string(f.root.join("config/projects.toml")).unwrap();
-    assert!(cfg.contains("archived"), "{cfg}");
-    let o = f.run_in_stick(&["backup", "--all"], None);
-    assert!(!o.status.success(), "archived project must drop from --all");
-    assert!(stderr(&o).contains("no active projects"), "{}", stderr(&o));
-}
-
-#[test]
-fn info_and_check_ok() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    f.prepare_backup("proj", "f.txt", "hello");
-    let o = f.run_in_stick(&["info", "proj"], None);
-    assert!(o.status.success(), "info failed: {}", stderr(&o));
-    assert!(!stdout(&o).trim().is_empty());
-    let o = f.run_in_stick(&["check", "proj"], None);
-    assert!(o.status.success(), "check failed: {}", stderr(&o));
-    assert!(stdout(&o).contains("ok"), "{}", stdout(&o));
-}
-
-#[test]
-fn restore_preserves_symlinks() {
-    use std::os::unix::fs::symlink;
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-
-    // Source dir with a regular file and a symlink to it.
-    let src = f._dir.path().join("sym_src");
-    std::fs::create_dir_all(&src).unwrap();
-    std::fs::write(src.join("real.txt"), "payload").unwrap();
-    symlink("real.txt", src.join("link.txt")).unwrap();
-    let host = hostname();
-    assert!(f
-        .run_in_stick(
-            &[
-                "new-project",
-                "sym",
-                "--host",
-                &format!("{host}={}", src.to_str().unwrap())
-            ],
-            Some("pw"),
-        )
-        .status
-        .success());
-    assert!(f.run_in_stick(&["backup", "sym"], None).status.success());
-
-    let target = f._dir.path().join("sym_out");
-    let o = f.run_in_stick(
-        &[
-            "restore",
-            "sym",
-            "--target",
-            target.to_str().unwrap(),
-            "--force",
-        ],
-        None,
-    );
-    assert!(o.status.success(), "restore failed: {}", stderr(&o));
-    // The link must come back as a symlink, not a dereferenced copy.
-    let meta = std::fs::symlink_metadata(target.join("link.txt")).unwrap();
-    assert!(
-        meta.file_type().is_symlink(),
-        "link.txt should be restored as a symlink"
-    );
-    assert_eq!(
-        std::fs::read_link(target.join("link.txt")).unwrap(),
-        std::path::Path::new("real.txt")
-    );
-}
-
-#[test]
-fn restore_mirror_deletes_extraneous() {
-    let f = Fixture::new();
-    assert!(f.init("pw").status.success());
-    f.prepare_backup("proj", "keep.txt", "keep");
-
-    let target = f._dir.path().join("dest2");
-    std::fs::create_dir_all(&target).unwrap();
-    std::fs::write(target.join("extra.txt"), "remove me").unwrap();
-
-    let o = f.run_in_stick(
-        &[
-            "restore",
-            "proj",
-            "--target",
-            target.to_str().unwrap(),
-            "--force",
-            "--mirror",
-        ],
-        None,
-    );
-    assert!(o.status.success(), "{}", stderr(&o));
-    assert!(target.join("keep.txt").exists());
-    assert!(
-        !target.join("extra.txt").exists(),
-        "mirror should delete extraneous files"
-    );
+fn man_and_completion() {
+    let o = Command::new(BIN).arg("man").output().unwrap();
+    assert!(out(&o).starts_with(".ie") || out(&o).contains(".TH"));
+    let o = Command::new(BIN)
+        .args(["completion", "bash"])
+        .output()
+        .unwrap();
+    assert!(out(&o).contains("borgport"));
 }

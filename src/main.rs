@@ -1,98 +1,142 @@
-//! borgport — portable USB-stick backup manager (BorgBackup wrapper).
-//!
-//! Full CLI surface, config model, and stick-root discovery, dispatching to the
-//! command handlers in [`commands`].
+//! borgport — carry your projects between PCs on an encrypted stick
+//! (a BorgBackup wrapper that knows which version is on which machine).
 
+mod agent;
 mod borg;
 mod cli;
-mod commands;
+mod cmd;
 mod config;
 mod diff;
-mod root;
-mod session;
+mod fsutil;
+mod git;
+mod meta;
+mod output;
+mod plan;
+mod retention;
+mod scan;
+mod signals;
+mod stick;
+mod tmp;
+mod util;
 mod vault;
 
-use anyhow::Result;
 use clap::{CommandFactory, Parser};
-use cli::{Cli, Command};
-use std::io;
+use cli::{Cli, Command, StickCmd};
+use std::process::ExitCode;
 
-fn main() -> Result<()> {
-    // Dynamic shell completion: when invoked as a completion request (via the
-    // `COMPLETE` env var wired up by activate.sh), this emits candidates and
-    // exits; otherwise it returns and normal parsing proceeds.
+fn main() -> ExitCode {
+    // Dynamic shell completion (`COMPLETE=bash borgport`, wired by activate.sh).
     clap_complete::CompleteEnv::with_factory(Cli::command).complete();
-
+    signals::install();
     let cli = Cli::parse();
-    dispatch(cli.command)
+    match run(cli.command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            if let Some(x) = e.downcast_ref::<output::Exit>() {
+                if x.code == 3 || x.code == 2 {
+                    eprintln!("{}", x.msg);
+                } else {
+                    eprintln!("error: {}", x.msg);
+                }
+                return ExitCode::from(x.code);
+            }
+            eprintln!("error: {e:#}");
+            ExitCode::from(1)
+        }
+    }
 }
 
-fn dispatch(command: Command) -> Result<()> {
+fn run(command: Option<Command>) -> anyhow::Result<()> {
+    let Some(command) = command else {
+        return cmd::inspect::status(None, false, false);
+    };
     match command {
-        // Wired up in phase 1.
-        Command::Status => commands::status(),
-        Command::ListProjects => commands::list_projects(),
-        Command::Doctor => commands::doctor(),
+        Command::Status {
+            project,
+            verify,
+            json,
+        } => cmd::inspect::status(project, verify, json.json),
+        Command::Save {
+            projects,
+            all,
+            message,
+            force,
+            dry_run,
+            verbose,
+        } => cmd::save(projects, all, message, force, dry_run, verbose),
+        Command::Get {
+            project,
+            version,
+            paths,
+            to,
+            path,
+            save_first,
+            overwrite,
+            delete_extra,
+            resume,
+            dry_run,
+        } => cmd::get::get(
+            project,
+            cmd::get::GetOpts {
+                version,
+                paths,
+                to,
+                path,
+                save_first,
+                overwrite,
+                delete_extra,
+                resume,
+                dry_run,
+                exact: false,
+            },
+        ),
+        Command::Undo { project } => cmd::get::undo(project),
+        Command::Log {
+            project,
+            machine,
+            limit,
+            json,
+        } => cmd::inspect::log(project, machine, limit, json.json),
+        Command::Diff {
+            project,
+            from,
+            to,
+            paths,
+            content,
+            all,
+        } => cmd::inspect::diff(project, from, to, paths, content, all),
+        Command::Browse { project, version } => cmd::inspect::browse(project, version),
+        Command::Project(c) => cmd::project::project(c),
+        Command::Machine(c) => cmd::project::machine(c),
+        Command::Cleanup { project, dry_run } => cmd::maint::cleanup(project, dry_run),
+        Command::Drop { project, version } => cmd::maint::drop(project, version),
+        Command::Space { json } => cmd::maint::space(json.json),
+        Command::Check { project, full } => cmd::maint::check(project, full),
+        Command::Validate { repair } => cmd::maint::validate(repair),
+        Command::Doctor => cmd::maint::doctor(),
+        Command::Setup {
+            dir,
+            unencrypted_ok,
+        } => cmd::setup::setup(dir, unencrypted_ok),
+        Command::Unlock => cmd::session::unlock(),
+        Command::Lock => cmd::session::lock(),
+        Command::Passwd => cmd::session::passwd(),
+        Command::Eject => cmd::stickcmd::eject(),
+        Command::Stick(StickCmd::Clone { dir }) => cmd::stickcmd::clone(dir),
+        Command::Stick(StickCmd::Promote) => cmd::stickcmd::promote(),
         Command::Completion { shell } => {
-            let mut cmd = Cli::command();
-            let name = cmd.get_name().to_string();
-            clap_complete::generate(shell, &mut cmd, name, &mut io::stdout());
+            let mut c = Cli::command();
+            clap_complete::generate(shell, &mut c, "borgport", &mut std::io::stdout());
             Ok(())
         }
         Command::Man => clap_mangen::Man::new(Cli::command())
-            .render(&mut io::stdout())
+            .render(&mut std::io::stdout())
             .map_err(Into::into),
-
-        // Phase 2 — vault & session.
-        Command::Init { path } => commands::init(path),
-        Command::Unlock => commands::unlock(),
-        Command::ChangePassword => commands::change_password(),
-        Command::Lock => commands::lock(),
-
-        // Phase 3 — core project/backup/restore.
-        Command::NewProject { name, path, host } => commands::new_project(name, path, host),
-        Command::EditProject {
-            project,
-            path,
-            add_host,
-            remove_host,
-        } => commands::edit_project(project, path, add_host, remove_host),
-        Command::ArchiveProject { project } => commands::archive_project(project),
-        Command::Backup {
-            project,
-            path,
-            all,
-            message,
-            verbose,
-            silent,
-        } => commands::backup(project, path, all, message, verbose, silent),
-        Command::Restore {
-            project,
-            version,
-            target,
-            tool,
-            force,
-            mirror,
-            verbose,
-            silent,
-        } => commands::restore(
-            project, version, target, tool, force, mirror, verbose, silent,
-        ),
-        Command::ListVersions { project } => commands::list_versions(project),
-        Command::Diff { project, from, to } => commands::diff(project, from, to),
-        Command::Mount { project, version } => commands::mount(project, version),
-        Command::Umount { project } => commands::umount(project),
-        Command::Info { project } => commands::info(project),
-        Command::Check { project } => commands::check(project),
-
-        // Phase 4 — destructive (behind fresh master-password gate).
-        Command::DeleteProject { project } => commands::delete_project(project),
-        Command::Prune { project, all } => commands::prune(project, all),
-        Command::DeleteVersion { project, version } => commands::delete_version(project, version),
-        Command::Compact { project } => commands::compact(project),
-
-        // Phase 5 — meta backup.
-        Command::ExportMeta { dest } => commands::export_meta(dest),
-        Command::SnapshotMeta => commands::snapshot_meta(),
+        Command::Agent {
+            root,
+            set_id,
+            idle,
+            max,
+        } => agent::serve(root, set_id, idle, max),
     }
 }

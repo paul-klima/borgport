@@ -15,7 +15,11 @@ age = "0.12.1"
 rpassword = "7.5.4"
 serde_json = "1.0.151"
 clap_mangen = "0.3.0"
-rustyline = "18"
+blake3 = "1.8.7"
+globset = "0.4.21"
+signal-hook = "0.4.5"
+rustix = { version = "1.1.6", features = ["fs", "process", "net", "termios"] }
+ciborium = "0.2.2"
 
 [profile.release]
 strip = true

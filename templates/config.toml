@@ -1,40 +1,43 @@
-# borgport global configuration.
-# Lives on the stick at BACKUP/config/config.toml.
+# borgport configuration (on the stick: borgport/config.toml).
+# Every key is checked: a typo is reported as an error, never ignored.
+# Run `borgport validate` after editing.
 
 [settings]
-# How long `unlock` keeps keys cached in tmpfs.
-agent_timeout = "15m"
-
-# Borg cache location: "host" | "stick" | "tmpfs".
-#   stick  — serial access avoids resyncs, portable (default)
-#   host   — ~/.cache/borg, fastest IO, resyncs on host switch
-#   tmpfs  — RAM, host stays clean, rebuilt each session
-cache = "stick"
-
-# Restore-diff tool: "auto" | "meld" | "delta" | "git" | "builtin".
-#   auto — meld (desktop) → delta → git → builtin, first available wins.
+# Borg compression: zstd,N (1-22) · lz4 · zlib,N · lzma,N · none · auto,<spec>
+compression = "zstd,6"
+# Diff viewer for `diff --content`: auto · meld · delta · git · builtin
+#   auto = meld on a desktop, else delta, else git, else builtin.
 diff_tool = "auto"
-
-# Borg compression. Optional — omit to use the built-in default (zstd,6).
-# compression = "zstd,6"
-
-# Known hosts (hostname -> metadata). `new-project` offers these as a checklist.
-[hosts]
-# laptop = { desc = "work laptop" }
-# nas    = { desc = "home NAS" }
+# Borg chunk cache: "stick" (shared by all PCs, no resync) · "tmpfs" (RAM)
+cache = "stick"
+# Unlocked session: lock after this many idle minutes, and at the latest
+# after max_minutes. Removing the stick always locks immediately.
+idle_minutes = 15
+max_minutes = 120
+# Remind to run `borgport stick clone` after this many days (0 = never).
+clone_reminder_days = 30
 
 [defaults]
-# Retention default: keep the N most recent versions (per host, per project).
-keep = { last = 30 }
-# Tiered alternative (override per project if preferred):
-# keep = { daily = 7, weekly = 4, monthly = 6 }
-
-# Default exclude patterns (extended per project). Note: .git is NOT excluded.
+# Paths never backed up (globs relative to the project folder, `**/` = at
+# any depth). They are also never touched by `get`. Projects can add more
+# (`borgport project exclude add`) or opt out of one of these.
+# Note: .git is NOT excluded — unpushed commits travel with the project.
 exclude = [
-    "node_modules/",
-    ".venv/",
-    "__pycache__/",
-    "target/",
-    "*.tmp",
-    "*.log",
+    "**/node_modules",
+    "**/.venv",
+    "**/__pycache__",
+    "**/target",
+    "**/*.tmp",
+    "**/.cache",
 ]
+
+# Retention for `borgport cleanup`, applied per machine. Always kept anyway:
+# each machine's latest version, every machine's current base, the newest
+# safety versions.
+[defaults.keep]
+all_days = 7          # keep every version of the last 7 days
+daily_days = 30       # then one per day for 30 days
+weekly_weeks = 26     # then one per week for 26 weeks
+monthly_months = 24   # then one per month for 24 months
+safety_days = 30      # safety versions expire after 30 days …
+safety_min = 3        # … but the newest 3 are always kept

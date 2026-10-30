@@ -4,7 +4,10 @@
 [advisories]
 # Fail on any security advisory. Waive a specific one by adding its RUSTSEC id
 # here with a reason, e.g. { id = "RUSTSEC-0000-0000", reason = "..." }.
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0374", reason = "basic-toml (unmaintained) is only used at build time by a proc-macro inside age; no runtime code." },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint via age's P-256/HPKE; borgport never uses P-256 (scrypt + X25519 only). Remove when age updates." },
+]
 
 [licenses]
 # All dependencies are permissively licensed. New deps with anything else must

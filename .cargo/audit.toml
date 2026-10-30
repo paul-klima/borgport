@@ -1,0 +1,9 @@
+# cargo-audit policy (`make audit`). Keep in sync with deny.toml [advisories].
+[advisories]
+ignore = [
+    # crypto-bigint 0.5.5 timing variability — pulled in by age 0.12.1 (latest)
+    # through its P-256/HPKE support. borgport only uses age's scrypt and
+    # X25519 recipients, never P-256, so the affected code never runs.
+    # Remove once age ships with crypto-bigint >= 0.7.6.
+    "RUSTSEC-2026-0387",
+]
