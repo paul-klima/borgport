@@ -3,13 +3,13 @@
 //! meta backup.
 
 use anyhow::{bail, Context, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{IsTerminal, Read};
+use std::io::{ErrorKind, IsTerminal, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
-use crate::borg::{self, Borg};
+use crate::borg::{self, Borg, Verbosity};
 use crate::config::{GlobalConfig, Keep, ProjectConfig, Projects};
 use crate::root::{self, Root, UuidCheck};
 use crate::session;
@@ -214,12 +214,15 @@ pub fn backup(
     path: Option<String>,
     all: bool,
     message: Option<String>,
+    verbose: bool,
+    silent: bool,
 ) -> Result<()> {
     let root = root::find()?;
     let vault = require_session(&root)?;
     let cfg = GlobalConfig::load(&root.path)?;
     let projects = Projects::load(&root.path)?;
     let host = hostname();
+    let verbosity = verbosity_from(verbose, silent);
 
     let targets = backup_targets(&projects, project, all, &host)?;
     for name in targets {
@@ -249,6 +252,7 @@ pub fn backup(
             &excludes,
             cfg.settings.compression(),
             message.as_deref(),
+            verbosity,
             Some(&log),
         )?;
         println!("backed up `{name}` from {source} (log: {})", log.display());
@@ -265,12 +269,15 @@ pub fn restore(
     tool: Option<String>,
     force: bool,
     mirror: bool,
+    verbose: bool,
+    silent: bool,
 ) -> Result<()> {
     let root = root::find()?;
     let vault = require_session(&root)?;
     let cfg = GlobalConfig::load(&root.path)?;
     let mut projects = Projects::load(&root.path)?;
     let host = hostname();
+    let verbosity = verbosity_from(verbose, silent);
 
     let pcfg = projects
         .projects
@@ -304,51 +311,106 @@ pub fn restore(
     let archives = borg.list()?;
     let archive = resolve_version(&archives, version.as_deref())?;
 
-    // Extract into a staging tree on the stick (archives store paths relative
-    // to the source, so staging becomes the content root directly). Staging on
-    // the stick — not tmpfs — avoids OOM when restoring large projects.
-    let staging = root.path.join("state/restore").join(&project);
-    let _ = fs::remove_dir_all(&staging);
-    let log = op_log_path(&root.path, "restore", &project);
-    println!("extracting `{project}` version `{}` …", archive.name);
-    borg.extract(&archive.name, &staging, Some(&log))?;
-
     let dest_path = Path::new(&dest);
-    // A first restore onto a host has nothing local to compare against, so the
-    // diff preview is meaningless (and can hang on GUI/pager diff tools). Skip
-    // it when the destination does not exist yet and go straight to restoring.
     let dest_exists = dest_path.exists();
-    if !force && dest_exists {
-        let tool = crate::diff::Tool::parse(
-            tool.as_deref()
-                .or(cfg.settings.diff_tool.as_deref())
-                .unwrap_or("auto"),
-        );
-        crate::diff::preview(tool, dest_path, &staging)?;
-        if !confirm(&format!(
-            "apply restore of `{project}` version `{}` to {dest}?",
-            archive.name
-        ))? {
-            let _ = fs::remove_dir_all(&staging);
-            println!("aborted; nothing changed");
-            return Ok(());
-        }
-    } else if !force {
+    let log = op_log_path(&root.path, "restore", &project);
+    // A diff preview needs something local to compare against, and `--force`
+    // asks to skip it.
+    let needs_preview = !force && dest_exists;
+    if !force && !dest_exists {
         println!("{dest} does not exist yet — first restore, skipping diff preview");
     }
 
-    fs::create_dir_all(dest_path).with_context(|| format!("creating {dest}"))?;
-    println!("applying files to {dest} …");
-    copy_tree(&staging, dest_path, mirror)?;
-    let _ = fs::remove_dir_all(&staging);
+    // Decide where the archive's content is read from.
+    //
+    // Mounting it (FUSE) is by far the cheapest: nothing is written at all, and
+    // rsync then transfers only the files that actually differ — a restore
+    // typically changes a fraction of the tree, so this is not a constant-factor
+    // win but an asymptotic one. Extracting, by contrast, always writes every
+    // byte of the archive.
+    //
+    // Without FUSE or rsync we fall back to extracting: into a staging tree on
+    // the stick when a diff has to be built from it, otherwise straight into the
+    // destination — one write pass instead of a full write onto the stick
+    // followed by a full copy back off it.
+    let staging = root.path.join("state/restore").join(&project);
+    let mount = try_mount(&borg, &root, &project, &archive.name);
+    let source: Option<&Path> = match &mount {
+        Some(m) => Some(m.path.as_path()),
+        None if needs_preview => {
+            // Archives store paths relative to the source, so the staging tree
+            // is the content root directly. It lives on the stick, not in
+            // tmpfs, so a large project cannot exhaust memory.
+            //
+            // A stale staging tree would corrupt the diff, so this cleanup must
+            // not fail quietly — `remove_entry` also deletes through read-only
+            // directories, which `remove_dir_all` cannot.
+            remove_entry(&staging)?;
+            println!("extracting `{project}` version `{}` …", archive.name);
+            borg.extract(&archive.name, &staging, verbosity, Some(&log))?;
+            Some(staging.as_path())
+        }
+        None => None,
+    };
+
+    match source {
+        Some(src) => {
+            if needs_preview {
+                // Nothing would change ⇒ skip the diff tool AND the write.
+                if !crate::diff::changed(dest_path, src)? {
+                    let _ = remove_entry(&staging);
+                    if persist {
+                        save_host_path(&mut projects, &root, &project, &host, &dest)?;
+                    }
+                    println!(
+                        "no changes — {dest} already matches `{project}` version `{}`; nothing to do",
+                        archive.name
+                    );
+                    return Ok(());
+                }
+                let tool = crate::diff::Tool::parse(
+                    tool.as_deref()
+                        .or(cfg.settings.diff_tool.as_deref())
+                        .unwrap_or("auto"),
+                );
+                crate::diff::preview(tool, dest_path, src)?;
+                if !confirm(&format!(
+                    "apply restore of `{project}` version `{}` to {dest}?",
+                    archive.name
+                ))? {
+                    let _ = remove_entry(&staging);
+                    println!("aborted; nothing changed");
+                    return Ok(());
+                }
+            }
+            fs::create_dir_all(dest_path).with_context(|| format!("creating {dest}"))?;
+            println!("applying files to {dest} …");
+            if mount.is_some() {
+                rsync_tree(src, dest_path, mirror, verbosity, Some(&log))?;
+            } else {
+                copy_tree(src, dest_path, mirror)?;
+            }
+            let _ = remove_entry(&staging);
+        }
+        None => {
+            fs::create_dir_all(dest_path).with_context(|| format!("creating {dest}"))?;
+            if mirror && dest_exists {
+                // No staged tree to compare against, so the archive's own path
+                // list says what may stay.
+                println!("removing files not in version `{}` …", archive.name);
+                prune_absent(dest_path, &borg.list_paths(&archive.name)?)?;
+            }
+            println!(
+                "extracting `{project}` version `{}` into {dest} …",
+                archive.name
+            );
+            borg.extract(&archive.name, dest_path, verbosity, Some(&log))?;
+        }
+    }
 
     // Remember an interactively-entered path for next time.
     if persist {
-        if let Some(pc) = projects.projects.get_mut(&project) {
-            pc.hosts.insert(host.clone(), dest.clone());
-            projects.save(&root.path)?;
-            println!("saved restore path for host `{host}`: {dest}");
-        }
+        save_host_path(&mut projects, &root, &project, &host, &dest)?;
     }
 
     println!(
@@ -493,6 +555,17 @@ pub fn doctor() -> Result<()> {
     println!("host: {}", hostname());
     print_tool("borg");
     print_tool("age");
+    // rsync + FUSE are what let a restore read a mounted archive instead of
+    // extracting it, which is the difference between a fast and a slow restore.
+    print_tool("rsync");
+    println!(
+        "fuse: {}",
+        if Path::new("/dev/fuse").exists() {
+            "/dev/fuse present"
+        } else {
+            "unavailable (restores extract instead of mounting)"
+        }
+    );
     match root::find() {
         Ok(r) => {
             println!("stick root: {}", r.path.display());
@@ -1082,6 +1155,35 @@ fn op_log_path(root: &Path, op: &str, project: &str) -> PathBuf {
         .join(format!("{op}-{project}-{ts}.log"))
 }
 
+/// Map the `--verbose`/`--silent` flags to a borg [`Verbosity`]. `--silent`
+/// wins if both are somehow set (clap makes them mutually exclusive anyway);
+/// the default is a compact live progress line.
+fn verbosity_from(verbose: bool, silent: bool) -> Verbosity {
+    if silent {
+        Verbosity::Silent
+    } else if verbose {
+        Verbosity::List
+    } else {
+        Verbosity::Progress
+    }
+}
+
+/// Persist `dest` as this host's path for `project` in projects.toml.
+fn save_host_path(
+    projects: &mut Projects,
+    root: &Root,
+    project: &str,
+    host: &str,
+    dest: &str,
+) -> Result<()> {
+    if let Some(pc) = projects.projects.get_mut(project) {
+        pc.hosts.insert(host.to_string(), dest.to_string());
+        projects.save(&root.path)?;
+        println!("saved restore path for host `{host}`: {dest}");
+    }
+    Ok(())
+}
+
 /// Interactive y/N confirmation on stdin.
 fn confirm(prompt: &str) -> Result<bool> {
     use std::io::Write;
@@ -1097,30 +1199,174 @@ fn confirm(prompt: &str) -> Result<bool> {
     ))
 }
 
+/// An archive mounted for the duration of one restore. Unmounting on drop means
+/// an aborted, declined or failed restore cannot leave a stray FUSE mount (and
+/// with it a held repository lock) behind.
+struct MountGuard<'a> {
+    borg: &'a Borg,
+    path: PathBuf,
+}
+
+impl Drop for MountGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.borg.umount(&self.path);
+        let _ = fs::remove_dir(&self.path);
+    }
+}
+
+/// Mount `archive` so a restore can read it in place instead of extracting it.
+///
+/// `None` means the fast path is unavailable — no rsync, no FUSE, or borg
+/// refused the mount — and the caller should fall back to extracting. That is a
+/// slowdown, not an error, so the reason is reported and the restore continues.
+fn try_mount<'a>(
+    borg: &'a Borg,
+    root: &Root,
+    project: &str,
+    archive: &str,
+) -> Option<MountGuard<'a>> {
+    // Probe the two prerequisites first: both checks are far cheaper than
+    // starting borg only to have the mount fail.
+    if !Path::new("/dev/fuse").exists() {
+        eprintln!("note: FUSE unavailable; extracting the archive instead of mounting it");
+        return None;
+    }
+    if !have_tool("rsync") {
+        eprintln!("note: rsync not found; extracting the archive instead of mounting it");
+        return None;
+    }
+    let path = root.path.join("state/mnt").join(project);
+    // A mount or directory left over from an interrupted run would shadow this
+    // one, so clear it first. Both are expected to fail when nothing is there.
+    if path.exists() {
+        let _ = borg.umount(&path);
+        let _ = fs::remove_dir(&path);
+    }
+    match borg.mount(archive, &path) {
+        Ok(()) => {
+            println!("mounted version `{archive}` — no extraction needed");
+            Some(MountGuard { borg, path })
+        }
+        Err(e) => {
+            eprintln!("note: cannot mount the archive, extracting it instead ({e})");
+            let _ = fs::remove_dir(&path);
+            None
+        }
+    }
+}
+
+/// Apply the contents of `src` onto `dst` with rsync, deleting extraneous
+/// entries when `mirror` is set.
+///
+/// rsync's quick check (size + mtime) skips files that already match, so only
+/// the actual differences are read and written — the point of the mounted fast
+/// path. It also replaces read-only files correctly, because it writes a
+/// temporary alongside the target and renames over it.
+///
+/// Ownership is deliberately not restored (`--no-owner --no-group`): that needs
+/// root, is out of scope for a per-user tool, and asking for it would make rsync
+/// complain on every single file.
+fn rsync_tree(
+    src: &Path,
+    dst: &Path,
+    mirror: bool,
+    verbosity: Verbosity,
+    log: Option<&Path>,
+) -> Result<()> {
+    let mut cmd = Command::new("rsync");
+    cmd.arg("--archive").arg("--no-owner").arg("--no-group");
+    if mirror {
+        cmd.arg("--delete");
+    }
+    match verbosity {
+        Verbosity::Silent => {}
+        Verbosity::Progress => {
+            cmd.arg("--info=progress2");
+        }
+        Verbosity::List => {
+            cmd.arg("--verbose");
+        }
+    }
+    if let Some(p) = log {
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).ok();
+        }
+        // rsync appends to the same op log borg writes to, so a restore's
+        // record is complete however it was applied.
+        cmd.arg(format!("--log-file={}", p.display()));
+    }
+    // Trailing slashes: copy the *contents* of `src` into `dst`, rather than
+    // nesting `src` itself inside it.
+    cmd.arg(format!("{}/", src.display()));
+    cmd.arg(format!("{}/", dst.display()));
+
+    let status = cmd
+        .status()
+        .context("failed to run `rsync` (is it installed and on PATH?)")?;
+    if !status.success() {
+        bail!(
+            "rsync failed (exit {})",
+            status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".into())
+        );
+    }
+    Ok(())
+}
+
+/// Whether an executable is callable on PATH.
+fn have_tool(name: &str) -> bool {
+    Command::new(name)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 /// Recursively copy `src` into `dst`, preserving symlinks (never dereferenced),
-/// permission bits (via `fs::copy`) and file mtimes. With `mirror`, first delete
-/// entries in `dst` that are absent from `src` (at every level).
+/// permission bits and file mtimes. With `mirror`, first delete entries in `dst`
+/// that are absent from `src` (at every level).
 ///
 /// `file_type()` from `read_dir` does not follow symlinks, so a symlink is
 /// recreated as a symlink rather than having its target copied — and a dangling
 /// symlink no longer aborts the whole restore. Ownership is not restored (that
 /// needs root and is out of scope for a per-user tool).
+///
+/// Read-only entries are the tricky part, and they are not exotic: every tree
+/// containing a `.git` directory has plenty, since loose objects and packs are
+/// mode 0444. Two rules keep those working.
+///   * An existing destination entry is unlinked before being written, never
+///     overwritten in place — `fs::copy` truncates the target, which fails with
+///     EACCES on a read-only file. Unlinking only needs write permission on the
+///     parent directory. This also means the copy always ends up with exactly
+///     the source's mode instead of inheriting the old file's.
+///   * A directory's own mode is applied only after its contents are written,
+///     so a read-only directory in the archive cannot lock us out of filling it.
 fn copy_tree(src: &Path, dst: &Path, mirror: bool) -> Result<()> {
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
-    fs::create_dir_all(dst).with_context(|| format!("creating {}", dst.display()))?;
+    let src_mode = fs::metadata(src)
+        .with_context(|| format!("reading metadata of {}", src.display()))?
+        .permissions()
+        .mode()
+        & 0o7777;
+    if !dst.is_dir() {
+        // Covers a plain file sitting where the archive has a directory.
+        remove_entry(dst)?;
+        fs::create_dir_all(dst).with_context(|| format!("creating {}", dst.display()))?;
+    }
+    ensure_writable_dir(dst)?;
+
     if mirror {
         for entry in fs::read_dir(dst)? {
             let entry = entry?;
             // symlink_metadata avoids following a symlink in `src` when testing
             // presence (a dangling link still counts as present).
             if src.join(entry.file_name()).symlink_metadata().is_err() {
-                let p = entry.path();
-                if entry.file_type()?.is_dir() {
-                    fs::remove_dir_all(&p)?;
-                } else {
-                    fs::remove_file(&p)?;
-                }
+                remove_entry(&entry.path())?;
             }
         }
     }
@@ -1132,22 +1378,98 @@ fn copy_tree(src: &Path, dst: &Path, mirror: bool) -> Result<()> {
         if ft.is_symlink() {
             let target = fs::read_link(&from)
                 .with_context(|| format!("reading symlink {}", from.display()))?;
-            let _ = fs::remove_file(&to);
-            let _ = fs::remove_dir_all(&to);
+            remove_entry(&to)?;
             symlink(&target, &to)
                 .with_context(|| format!("recreating symlink {}", to.display()))?;
         } else if ft.is_dir() {
             copy_tree(&from, &to, mirror)?;
         } else {
+            remove_entry(&to)?;
             fs::copy(&from, &to)
                 .with_context(|| format!("copying {} -> {}", from.display(), to.display()))?;
-            // Best-effort mtime preservation (ignore failures on odd filesystems).
+            // Best-effort mtime preservation (ignore failures on odd
+            // filesystems). The handle is opened read-only on purpose: futimens
+            // accepts that for a file we own, whereas opening a 0444 copy for
+            // writing would fail and silently drop the mtime.
             if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
-                if let Ok(f) = fs::File::options().write(true).open(&to) {
+                if let Ok(f) = fs::File::open(&to) {
                     let _ = f.set_modified(mtime);
                 }
             }
         }
+    }
+    // Last, so the directory stayed writable while we were filling it.
+    fs::set_permissions(dst, fs::Permissions::from_mode(src_mode))
+        .with_context(|| format!("setting mode on {}", dst.display()))?;
+    Ok(())
+}
+
+/// Delete everything under `dst` that `archived` does not list — the `--mirror`
+/// half of a staging-free restore. `archived` holds every path in the archive
+/// relative to its content root, which is exactly what walking a staged tree
+/// would have told us; borg lists the root itself as `"."`, which is not an
+/// entry to match against.
+fn prune_absent(dst: &Path, archived: &[String]) -> Result<()> {
+    let keep: HashSet<PathBuf> = archived
+        .iter()
+        .filter(|p| p.as_str() != ".")
+        .map(PathBuf::from)
+        .collect();
+    prune_level(dst, Path::new(""), &keep)
+}
+
+fn prune_level(dir: &Path, rel: &Path, keep: &HashSet<PathBuf>) -> Result<()> {
+    ensure_writable_dir(dir)?;
+    for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry?;
+        let child = rel.join(entry.file_name());
+        if !keep.contains(&child) {
+            remove_entry(&entry.path())?;
+        } else if entry.file_type()?.is_dir() {
+            // `file_type` does not dereference, so a symlink is never descended
+            // into — a linked-to tree outside the project stays untouched.
+            prune_level(&entry.path(), &child, keep)?;
+        }
+    }
+    Ok(())
+}
+
+/// Unlink whatever is at `path` — file, symlink or whole directory tree. A
+/// missing path is not an error.
+///
+/// Used instead of `fs::remove_dir_all`, which cannot delete through a
+/// read-only directory: removing an entry needs write+exec on its *parent*, and
+/// restored trees may well contain a 0555 directory.
+fn remove_entry(path: &Path) -> Result<()> {
+    let md = match fs::symlink_metadata(path) {
+        Ok(md) => md,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("reading metadata of {}", path.display())),
+    };
+    if !md.is_dir() {
+        return fs::remove_file(path).with_context(|| format!("removing {}", path.display()));
+    }
+    ensure_writable_dir(path)?;
+    for entry in fs::read_dir(path).with_context(|| format!("reading {}", path.display()))? {
+        remove_entry(&entry?.path())?;
+    }
+    fs::remove_dir(path).with_context(|| format!("removing {}", path.display()))
+}
+
+/// Give the owner write+exec on `dir` if they lack it, so entries inside can be
+/// created, replaced or unlinked. Callers that recreate a tree restore the
+/// intended mode themselves once the contents are in place.
+fn ensure_writable_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = fs::metadata(dir)
+        .with_context(|| format!("reading metadata of {}", dir.display()))?
+        .permissions()
+        .mode()
+        & 0o7777;
+    if mode & 0o300 != 0o300 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o300))
+            .with_context(|| format!("making {} writable", dir.display()))?;
     }
     Ok(())
 }
@@ -1225,6 +1547,141 @@ mod tests {
             ]
         );
         assert!(keep_args(&Keep::default()).is_empty());
+    }
+
+    /// Build a `src`/`dst` pair under a fresh temp dir.
+    fn trees() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        (tmp, src, dst)
+    }
+
+    fn write_mode(path: &Path, content: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, content).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn copy_tree_replaces_read_only_file() {
+        // Git loose objects and packs are mode 0444, so a restore over an
+        // existing checkout hits this on essentially every project: truncating
+        // such a file in place fails with EACCES.
+        let (tmp, src, dst) = trees();
+        write_mode(&src.join("obj"), "new", 0o444);
+        write_mode(&dst.join("obj"), "old", 0o444);
+
+        copy_tree(&src, &dst, false).unwrap();
+
+        assert_eq!(fs::read_to_string(dst.join("obj")).unwrap(), "new");
+        assert_eq!(mode_of(&dst.join("obj")), 0o444, "source mode is preserved");
+        remove_entry(tmp.path()).unwrap();
+    }
+
+    #[test]
+    fn copy_tree_fills_read_only_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (tmp, src, dst) = trees();
+        let ro = src.join("ro");
+        fs::create_dir(&ro).unwrap();
+        write_mode(&ro.join("f"), "content", 0o444);
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+
+        copy_tree(&src, &dst, false).unwrap();
+
+        assert_eq!(fs::read_to_string(dst.join("ro/f")).unwrap(), "content");
+        assert_eq!(
+            mode_of(&dst.join("ro")),
+            0o555,
+            "the directory mode is applied after its contents"
+        );
+        remove_entry(tmp.path()).unwrap();
+    }
+
+    #[test]
+    fn copy_tree_mirror_deletes_inside_read_only_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (tmp, src, dst) = trees();
+        fs::create_dir(src.join("d")).unwrap();
+        fs::write(src.join("d/keep"), "k").unwrap();
+        fs::create_dir(dst.join("d")).unwrap();
+        fs::write(dst.join("d/keep"), "k").unwrap();
+        fs::write(dst.join("d/stale"), "s").unwrap();
+        fs::set_permissions(dst.join("d"), fs::Permissions::from_mode(0o555)).unwrap();
+
+        copy_tree(&src, &dst, true).unwrap();
+
+        assert!(dst.join("d/keep").exists());
+        assert!(!dst.join("d/stale").exists(), "mirror removes extra files");
+        remove_entry(tmp.path()).unwrap();
+    }
+
+    #[test]
+    fn copy_tree_replaces_a_file_where_the_archive_has_a_directory() {
+        let (tmp, src, dst) = trees();
+        fs::create_dir(src.join("x")).unwrap();
+        fs::write(src.join("x/inner"), "i").unwrap();
+        fs::write(dst.join("x"), "was a file").unwrap();
+
+        copy_tree(&src, &dst, false).unwrap();
+
+        assert_eq!(fs::read_to_string(dst.join("x/inner")).unwrap(), "i");
+        remove_entry(tmp.path()).unwrap();
+    }
+
+    #[test]
+    fn remove_entry_deletes_through_read_only_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = tmp.path().join("tree");
+        fs::create_dir_all(tree.join("a/b")).unwrap();
+        write_mode(&tree.join("a/b/f"), "x", 0o444);
+        fs::set_permissions(tree.join("a/b"), fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(tree.join("a"), fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(
+            fs::remove_dir_all(&tree).is_err(),
+            "precondition: the plain version cannot do this"
+        );
+
+        remove_entry(&tree).unwrap();
+
+        assert!(!tree.exists());
+        // A missing path is not an error.
+        remove_entry(&tree).unwrap();
+    }
+
+    #[test]
+    fn prune_absent_removes_unarchived_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        fs::create_dir_all(dst.join("keep/inner")).unwrap();
+        fs::create_dir_all(dst.join("gone/deep")).unwrap();
+        fs::write(dst.join("keep/inner/f"), "f").unwrap();
+        fs::write(dst.join("keep/extra"), "e").unwrap();
+        fs::write(dst.join("gone/deep/g"), "g").unwrap();
+        fs::write(dst.join("loose"), "l").unwrap();
+
+        // Exactly what `borg list` reports for such an archive.
+        let archived = [".", "keep", "keep/inner", "keep/inner/f", "loose"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>();
+        prune_absent(&dst, &archived).unwrap();
+
+        assert!(dst.join("keep/inner/f").exists());
+        assert!(dst.join("loose").exists());
+        assert!(!dst.join("keep/extra").exists(), "nested extra file");
+        assert!(!dst.join("gone").exists(), "whole unarchived subtree");
     }
 
     #[test]

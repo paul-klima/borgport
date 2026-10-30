@@ -116,6 +116,12 @@ pub enum Command {
         /// Attach a comment to this version (like a commit message).
         #[arg(short = 'm', long)]
         message: Option<String>,
+        /// List every file as it is backed up (default shows a progress line).
+        #[arg(short = 'v', long)]
+        verbose: bool,
+        /// Suppress borg's progress output entirely.
+        #[arg(long, conflicts_with = "verbose")]
+        silent: bool,
     },
     /// Restore/transfer a project version to the current host (diff preview first).
     Restore {
@@ -137,6 +143,12 @@ pub enum Command {
         /// restored version (default merges, keeping extra files).
         #[arg(long)]
         mirror: bool,
+        /// List every file as it is extracted (default shows a progress line).
+        #[arg(short = 'v', long)]
+        verbose: bool,
+        /// Suppress borg's progress output entirely.
+        #[arg(long, conflicts_with = "verbose")]
+        silent: bool,
     },
     /// List versions (archives) of a project.
     ListVersions {

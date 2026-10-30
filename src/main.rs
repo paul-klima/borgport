@@ -63,7 +63,9 @@ fn dispatch(command: Command) -> Result<()> {
             path,
             all,
             message,
-        } => commands::backup(project, path, all, message),
+            verbose,
+            silent,
+        } => commands::backup(project, path, all, message, verbose, silent),
         Command::Restore {
             project,
             version,
@@ -71,7 +73,11 @@ fn dispatch(command: Command) -> Result<()> {
             tool,
             force,
             mirror,
-        } => commands::restore(project, version, target, tool, force, mirror),
+            verbose,
+            silent,
+        } => commands::restore(
+            project, version, target, tool, force, mirror, verbose, silent,
+        ),
         Command::ListVersions { project } => commands::list_versions(project),
         Command::Diff { project, from, to } => commands::diff(project, from, to),
         Command::Mount { project, version } => commands::mount(project, version),

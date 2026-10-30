@@ -95,6 +95,30 @@ fn delta(old: &Path, new: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether restoring `new` over `old` would change anything — a differing set
+/// of files or any differing content. Lets `restore` skip the diff preview (and
+/// the copy) entirely when the target already matches the restored version, so
+/// no diff tool is launched for a no-op restore.
+pub fn changed(old: &Path, new: &Path) -> Result<bool> {
+    let mut old_files = BTreeMap::new();
+    collect(old, old, &mut old_files)?;
+    let mut new_files = BTreeMap::new();
+    collect(new, new, &mut new_files)?;
+
+    if old_files.len() != new_files.len() {
+        return Ok(true);
+    }
+    for (rel, &nlen) in &new_files {
+        match old_files.get(rel) {
+            None => return Ok(true),
+            Some(&olen) if differs(&old.join(rel), &new.join(rel), olen, nlen) => return Ok(true),
+            Some(_) => {}
+        }
+    }
+    // Equal counts and every file matches by content ⇒ nothing would change.
+    Ok(false)
+}
+
 // --- built-in tree diff (no external tools) ----------------------------
 
 fn builtin(old: &Path, new: &Path) -> Result<()> {

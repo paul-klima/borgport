@@ -434,6 +434,113 @@ fn restore_abort_leaves_target_untouched() {
     );
 }
 
+/// Read-only files in the target used to abort a restore with EACCES: the copy
+/// truncated them in place instead of replacing them. They are not an edge case
+/// — every `.git` directory is full of them (loose objects and packs are 0444).
+#[test]
+fn restore_replaces_read_only_files_in_target() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    // A read-only file inside a read-only directory, as git lays them out.
+    let src = f._dir.path().join("ro_src");
+    std::fs::create_dir_all(src.join("objects/ab")).unwrap();
+    std::fs::write(src.join("objects/ab/obj"), "NEW").unwrap();
+    std::fs::set_permissions(src.join("objects/ab/obj"), PermissionsExt::from_mode(0o444)).unwrap();
+    std::fs::set_permissions(src.join("objects/ab"), PermissionsExt::from_mode(0o555)).unwrap();
+    let host = hostname();
+    assert!(f
+        .run_in_stick(
+            &[
+                "new-project",
+                "ro",
+                "--host",
+                &format!("{host}={}", src.to_str().unwrap()),
+            ],
+            Some("pw"),
+        )
+        .status
+        .success());
+    assert!(f.run_in_stick(&["backup", "ro"], None).status.success());
+
+    // Same layout in the target, but with stale content.
+    let target = f._dir.path().join("ro_dest");
+    std::fs::create_dir_all(target.join("objects/ab")).unwrap();
+    std::fs::write(target.join("objects/ab/obj"), "OLD").unwrap();
+    std::fs::set_permissions(
+        target.join("objects/ab/obj"),
+        PermissionsExt::from_mode(0o444),
+    )
+    .unwrap();
+    std::fs::set_permissions(target.join("objects/ab"), PermissionsExt::from_mode(0o555)).unwrap();
+
+    // No --force, so this goes through the diff preview and the copy.
+    let o = f.run_in_stick_stdin(
+        &[
+            "restore",
+            "ro",
+            "--target",
+            target.to_str().unwrap(),
+            "--tool",
+            "builtin",
+        ],
+        None,
+        "y\n",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(
+        std::fs::read_to_string(target.join("objects/ab/obj")).unwrap(),
+        "NEW"
+    );
+
+    // Leave nothing behind that the temp dir cannot clean up.
+    std::fs::set_permissions(target.join("objects/ab"), PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(src.join("objects/ab"), PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+/// `--force --mirror` over a populated target: extraneous entries go, read-only
+/// ones are replaced, and no staging tree is left behind.
+#[test]
+fn restore_force_mirror_replaces_read_only_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    assert!(f.init("pw").status.success());
+    f.prepare_backup("proj", "keep.txt", "NEW");
+
+    let target = f._dir.path().join("fm_dest");
+    std::fs::create_dir_all(target.join("stale_dir")).unwrap();
+    std::fs::write(target.join("keep.txt"), "OLD").unwrap();
+    std::fs::set_permissions(target.join("keep.txt"), PermissionsExt::from_mode(0o444)).unwrap();
+    std::fs::write(target.join("stale_dir/x"), "x").unwrap();
+
+    let o = f.run_in_stick(
+        &[
+            "restore",
+            "proj",
+            "--target",
+            target.to_str().unwrap(),
+            "--force",
+            "--mirror",
+        ],
+        None,
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(
+        std::fs::read_to_string(target.join("keep.txt")).unwrap(),
+        "NEW"
+    );
+    assert!(
+        !target.join("stale_dir").exists(),
+        "mirror should delete extraneous directories"
+    );
+    assert!(
+        !f.root.join("state/restore/proj").exists(),
+        "no staging tree when nothing has to be diffed"
+    );
+}
+
 #[test]
 fn diff_between_versions_shows_change() {
     let f = Fixture::new();

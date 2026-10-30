@@ -10,7 +10,9 @@ wrapper — no server, everything runs from the stick.
 - **Encrypted keys in a master-password vault** (age), so a repo copied off the
   (already LUKS-encrypted) stick is still useless without the master password.
 - **Portable binaries** (`borgport`, `borg`, `age`, `delta`, `difft`) live in
-  `bin/` on the stick; nothing is installed on the host.
+  `bin/` on the stick; nothing is installed on the host. The host's `rsync` is
+  used for the fast restore path when present (see below), and `borgport doctor`
+  reports whether it and FUSE are available.
 - **CLI with shell completion** for bash/zsh/fish.
 
 ## Layout on the stick
@@ -134,6 +136,23 @@ Full reference: `man man/borgport.1` (or `borgport man | man -l -`).
   `version` is `latest` (default), a 1-based index, or an archive name. Shows a
   **diff preview** first (see below), then asks before writing. `--mirror` also
   deletes files absent from the version; the default merges.
+
+#### How a restore reads the archive
+
+When **FUSE and rsync** are both available, the version is mounted and rsync
+applies it: nothing is extracted, and only files that actually differ are
+transferred. Since a restore usually changes a fraction of the tree, this is
+normally the fastest option by a wide margin — prefer it.
+
+Without FUSE or rsync, borgport extracts instead. With `--force` (or on a first
+restore) it extracts straight into the target — one write pass. Otherwise it has
+to materialize the version into `state/restore/<project>` on the stick first,
+because the diff preview needs a tree to compare against; that path writes
+everything twice, so `--force` is markedly cheaper on a slow stick.
+
+All three paths restore file modes and mtimes from the archive, replace
+read-only files correctly (`.git` object stores are full of 0444 files), and
+never dereference symlinks. Ownership is not restored — that would need root.
 
 ### Diff preview (`diff_tool = auto|meld|delta|git|builtin`)
 

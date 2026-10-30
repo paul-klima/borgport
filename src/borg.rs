@@ -32,6 +32,29 @@ pub struct Archive {
     pub start: String,
 }
 
+/// How much borg should report during `create`/`extract`.
+///
+/// `Progress` (the default) shows a compact, live-updating status line;
+/// `List` prints one line per file (`--verbose`); `Silent` suppresses borg's
+/// own output entirely, leaving only borgport's status messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verbosity {
+    Silent,
+    Progress,
+    List,
+}
+
+impl Verbosity {
+    /// The borg reporting flags for this level (empty when silent).
+    fn flags(self) -> &'static [&'static str] {
+        match self {
+            Verbosity::Silent => &[],
+            Verbosity::Progress => &["--progress"],
+            Verbosity::List => &["--list"],
+        }
+    }
+}
+
 /// Removes the materialized tmpfs keyfile when the borg context is dropped.
 struct KeyfileGuard {
     path: PathBuf,
@@ -323,21 +346,24 @@ impl Borg {
         excludes: &[String],
         compression: &str,
         comment: Option<&str>,
+        verbosity: Verbosity,
         log: Option<&Path>,
     ) -> Result<()> {
         let archive = format!(
             "{}::{{hostname}}-{{utcnow:%Y-%m-%dT%H:%M:%S.%f}}",
             self.repo_str()
         );
-        // `--list --stats` streams per-file status and a closing summary so the
-        // user (and the log) get feedback during long backups.
-        let mut args: Vec<String> = vec![
-            "create".into(),
-            "--list".into(),
-            "--stats".into(),
-            "--compression".into(),
-            compression.into(),
-        ];
+        // Report per `verbosity`; `--stats` adds a concise closing summary
+        // (not a per-file flood) unless the caller asked for silence.
+        let mut args: Vec<String> = vec!["create".into()];
+        for f in verbosity.flags() {
+            args.push((*f).into());
+        }
+        if verbosity != Verbosity::Silent {
+            args.push("--stats".into());
+        }
+        args.push("--compression".into());
+        args.push(compression.into());
         for e in excludes {
             args.push("--exclude".into());
             args.push(e.clone());
@@ -355,11 +381,23 @@ impl Borg {
 
     /// Extract an archive's contents into `into` (which becomes the content
     /// root, since archives store paths relative to the source). Output is
-    /// streamed live (`--list`) and, when `log` is set, tee'd to a log file.
-    pub fn extract(&self, archive: &str, into: &Path, log: Option<&Path>) -> Result<()> {
+    /// streamed live per `verbosity` and, when `log` is set, tee'd to a log file.
+    pub fn extract(
+        &self,
+        archive: &str,
+        into: &Path,
+        verbosity: Verbosity,
+        log: Option<&Path>,
+    ) -> Result<()> {
         fs::create_dir_all(into).with_context(|| format!("creating {}", into.display()))?;
         let spec = format!("{}::{}", self.repo_str(), archive);
-        run_borg_streamed(&self.env, Some(into), &["extract", "--list", &spec], log)?;
+        let mut args: Vec<String> = vec!["extract".into()];
+        for f in verbosity.flags() {
+            args.push((*f).into());
+        }
+        args.push(spec);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_borg_streamed(&self.env, Some(into), &refs, log)?;
         Ok(())
     }
 
@@ -436,6 +474,32 @@ impl Borg {
             &["umount", &mountpoint.display().to_string()],
         )?;
         Ok(())
+    }
+
+    /// Every path stored in an archive, relative to its content root.
+    ///
+    /// Because `create` archives `.`, borg lists the root itself as `"."` and
+    /// everything below it without a leading `./` (`sub`, `sub/file`), so the
+    /// result is directly comparable to paths walked from a restore target.
+    /// This is what lets `--mirror` decide what to delete without first
+    /// materializing the archive into a staging tree.
+    pub fn list_paths(&self, archive: &str) -> Result<Vec<String>> {
+        let spec = format!("{}::{}", self.repo_str(), archive);
+        let out = run_borg(&self.env, None, &["list", "--json-lines", &spec])?;
+        #[derive(Deserialize)]
+        struct ItemJson {
+            path: String,
+        }
+        let mut paths = Vec::new();
+        for line in out.stdout.split(|&b| b == b'\n') {
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let item: ItemJson =
+                serde_json::from_slice(line).context("parsing `borg list --json-lines` output")?;
+            paths.push(item.path);
+        }
+        Ok(paths)
     }
 
     /// List archives (versions), oldest first.
