@@ -1,216 +1,238 @@
 # borgport
 
-Portable, self-contained backup & host-to-host transfer manager for a
-LUKS-encrypted USB stick. A thin [BorgBackup](https://www.borgbackup.org/)
-wrapper — no server, everything runs from the stick.
+Carry your projects between PCs on an encrypted USB stick, and keep an extra
+backup in your pocket while you're at it. borgport uses
+[BorgBackup](https://www.borgbackup.org/) underneath and adds the part borg
+doesn't have: it **knows which version is on which PC**. So it can tell you
+whether this folder is up to date, changed here, or behind, and it never
+overwrites unsaved work.
 
-- **One repo per project**, shared across hosts. Back up on host X, restore on
-  host Y — that's the transfer story.
-- **Per-host paths**: config records where each project lives on each host.
-- **Encrypted keys in a master-password vault** (age), so a repo copied off the
-  (already LUKS-encrypted) stick is still useless without the master password.
-- **Portable binaries** (`borgport`, `borg`, `age`, `delta`, `difft`) live in
-  `bin/` on the stick; nothing is installed on the host. The host's `rsync` is
-  used for the fast restore path when present (see below), and `borgport doctor`
-  reports whether it and FUSE are available.
-- **CLI with shell completion** for bash/zsh/fish.
+There's no server and nothing to install on the PCs. Everything lives on the stick.
 
-## Layout on the stick
+## The idea in 30 seconds
 
 ```
-<stick>/BACKUP/
-├── bin/            borgport, borg, age, delta, difft
-├── config/         config.toml (settings/hosts/defaults), projects.toml
-├── data/
-│   ├── repos/      one borg repo per project, plus _meta
-│   └── vault.age   age-encrypted borg keys (master password)
-├── state/          borg base/security/cache, logs, mounts
-├── activate.sh     `source` it per host
-└── .borgport-root  marker + expected filesystem UUID
+work PC                           stick                          home PC
+~/code/webapp  ── borgport save ──▶  #1 #2 #3  ── borgport get ──▶  ~/code/webapp
 ```
 
-## Installation
+- **Project**: a folder you carry around (`webapp`, `thesis`, …).
+- **Version**: a saved state of a project, numbered `#1, #2, …`. Each version
+  records which PC made it, when, and an optional note.
+- **PC**: each machine gets a name on first use (stable even if the hostname
+  changes).
+- **This folder's version**: borgport remembers which version each PC's folder
+  was last saved as or fetched from. That's how it knows:
 
-Nothing is installed on any host — borgport runs entirely from the stick.
+| state | means | next |
+|---|---|---|
+| `up to date` | folder = latest version | nothing |
+| `changed here` | you edited since the last save/get | `borgport save` |
+| `newer on stick` | another PC saved a newer version | `borgport get` |
+| `diverged` | both of the above | `borgport diff`, then choose |
+| `not on this PC` | project exists, no folder here yet | `borgport get <project>` |
 
-### 1. Build the release bundle (once, on a machine with Rust)
+Just type **`borgport`** for this overview, on any PC.
+
+## First stick
+
+1. **Encrypt the stick** (once; this erases it). borgport never formats
+   anything itself. `borgport setup` prints these commands if the stick isn't
+   ready:
+   ```bash
+   lsblk                                              # find the device, e.g. /dev/sdb1
+   sudo cryptsetup luksFormat --type luks2 /dev/sdb1
+   sudo cryptsetup open /dev/sdb1 borgstick
+   sudo mkfs.ext4 -L BORGSTICK /dev/mapper/borgstick
+   sudo cryptsetup close borgstick
+   ```
+   Re-plug it. Your desktop asks for the LUKS passphrase and mounts it. Then
+   `sudo chown "$USER:" /media/$USER/BORGSTICK`.
+2. **Unpack and set up**:
+   ```bash
+   tar xzf borgport-0.4.0-x86_64.tgz -C /media/$USER/BORGSTICK
+   /media/$USER/BORGSTICK/borgport/borgport setup
+   ```
+   This asks for a **master password** and a name for this PC.
+   **There is no recovery: forget the master password and everything is lost.**
+3. **Add projects and save**:
+   ```bash
+   cd ~/code/webapp
+   /media/$USER/BORGSTICK/borgport/borgport project add
+   borgport save -m "first"
+   ```
+   Optional: `source /media/$USER/BORGSTICK/borgport/activate.sh` puts
+   `borgport` on PATH with tab completion. You can also always run the binary
+   on the stick directly.
+
+## Daily use
 
 ```bash
-make package        # → borgport-<version>-x86_64.tgz
+borgport                     # overview: what's changed, what's newer, what to do
+borgport save -m "auth done" # inside a project folder (or: borgport save webapp / --all)
+borgport get                 # bring this folder up to the latest version
+borgport log                 # versions: number, age, PC, +added ~changed -removed, note
+borgport diff                # this folder vs latest   (diff #3 #5, diff here #2, --content)
+borgport eject               # offers to save leftovers, locks, unmounts, "safe to unplug"
 ```
 
-The tarball bundles the static `borgport` binary plus portable `borg`, `age`,
-`delta` and `difft`, `activate.sh`, config templates, this README and the man
-page. Use `BUNDLE_TOOLS=0 make package` to skip the helper tools and rely on
-system-installed ones instead.
+**On a new PC:** `borgport get webapp`. borgport suggests a folder (the same
+place relative to your home) and remembers it. Excluded folders don't travel,
+so it reminds you: `hint: node_modules is never saved — run npm install`.
 
-Toolchain on a bare machine:
+**Versions** can be named as `#12` / `12`, `latest`, or a PC name (= that PC's
+latest version): `borgport get webapp laptop`.
 
-```bash
-rustup target add x86_64-unknown-linux-musl && sudo apt install musl-tools
+### When both PCs changed something
+
+`get` refuses to overwrite local changes and offers three ways out:
+
+```
+✋ this folder has local changes since #3 (work, 2d ago) that the version would overwrite:
+    src/parser.rs
+Choose:
+  borgport get webapp --save-first   keep your changes as a version, then get
+  borgport get webapp --to <dir>     get it into another folder, compare yourself
+  borgport get webapp --overwrite    replace them (a safety version is saved first)
 ```
 
-### 2. Unpack onto the (LUKS-unlocked) stick
+- `--save-first` *parks* your changes as their own version (shown as `(parked)`
+  in `log`; other PCs are never offered it as "latest"), then gets.
+- Whenever content that's in no version would be replaced, a **safety version**
+  is saved first. `borgport undo` brings back the state before the last get.
+- Files that were deleted on the other PC are deleted here too. Files that
+  exist only here are **listed, never deleted silently**: you're asked (or
+  pass `--delete-extra`).
+- **Excluded paths are never touched** (`node_modules`, `target`, `.venv`, …).
 
-The tarball's top-level directory is `borgport/`, but the stick-root name is
-arbitrary — `activate.sh` locates itself. To install into a differently named
-root (e.g. `BACKUP/`), strip the leading component:
+borgport doesn't merge. For code, that's what git is for.
 
-```bash
-mkdir -p /media/you/STICK/BACKUP
-tar xzf borgport-<version>-x86_64.tgz -C /media/you/STICK/BACKUP --strip-components=1
-# → /media/you/STICK/BACKUP/   (this directory is the stick root)
-```
+### git repositories
 
-Or keep the default name: `tar xzf borgport-<version>-x86_64.tgz -C /media/you/STICK/`.
+`.git` is saved along with the rest, so unpushed commits, branches and stashes
+travel too. borgport understands git just enough to be safe:
 
-### 3. Initialise the stick (once)
-
-```bash
-/media/you/STICK/borgport/bin/borgport init /media/you/STICK/borgport
-```
-
-Prompts for the master password (twice) and creates `data/`, an empty
-`vault.age`, the `.borgport-root` marker (with the filesystem UUID), and the
-skeleton config.
-
-### 4. Activate on each host
-
-```bash
-source /media/you/STICK/borgport/activate.sh
-```
-
-Puts `bin/` on `PATH`, sets the `BORG_*` environment, locates the stick root,
-and loads shell completion (bash/zsh). To make it automatic, add to your
-`~/.bashrc` / `~/.zshrc` (the mount path differs per host):
-
-```bash
-[ -f /media/you/STICK/borgport/activate.sh ] && . /media/you/STICK/borgport/activate.sh
-```
-
-> **Protect the keys.** Losing `vault.age` loses every repo, and one stick is a
-> single point of failure. Run `borgport export-meta <off-stick-dir>` regularly,
-> and store the master password separately (there is no recovery).
-
-## Quick start
-
-```bash
-# 1. Unlock the vault for this session (cached ~15 min):
-borgport unlock
-
-# 2. Create a project and back it up:
-borgport new-project notes --path /home/you/notes   # path on THIS host
-borgport backup notes -m "before the big refactor"
-borgport list-versions notes
-
-# 3. Transfer to another host: move the stick, activate, unlock, then:
-borgport restore notes --target /home/you/notes     # shows a diff, asks first
-```
+- a new local commit, branch, tag or stash counts as **changed here**, so `get`
+  won't overwrite it;
+- `.git/index`, logs and object repacks are ignored, so no false alarms;
+- `diff` shows `main: 1a2b3c4d → 5e6f7a8b`;
+- `get` warns when an incoming version changes `.git/hooks` or `.git/config`.
 
 ## Commands
 
-| Area | Commands |
-|------|----------|
-| Setup/session | `init` · `unlock` · `lock` · `status` |
-| Projects | `new-project` · `edit-project` · `list-projects` · `archive-project` · `delete-project` |
-| Backup/restore | `backup` · `restore` · `list-versions` · `diff` · `mount` · `umount` |
-| Maintenance | `info` · `check` · `prune` · `delete-version` · `compact` |
-| Meta/tooling | `export-meta` · `snapshot-meta` · `doctor` · `completion` · `man` |
+| | |
+|---|---|
+| `borgport` / `status [project] [--verify] [--json]` | overview, or one project in detail |
+| `save [projects…\|--all] [-m msg] [--dry-run] [--force]` | save a version |
+| `get [project] [version] [-- paths…] [--path DIR] [--to DIR] [--save-first\|--overwrite] [--delete-extra] [--resume] [--dry-run]` | bring a version here (or only some files) |
+| `undo [project]` | back to before the last get |
+| `log [project] [--machine PC] [-n N] [--json]` | version history |
+| `diff [project] [from] [to] [-- paths…] [--content] [--all]` | compare (`here` = this folder) |
+| `browse [project] [version]` | look inside a version (FUSE, or a temporary copy) |
+| `project add\|list\|move\|rename\|archive\|unarchive\|delete` | manage projects |
+| `project exclude list\|add\|rm`, `project keep` | what's never saved; retention |
+| `machine list\|rename\|forget` | known PCs |
+| `cleanup [project] [--dry-run]` · `drop <project> <version>` | free space |
+| `space [--json]` · `check [--full]` · `validate [--repair]` · `doctor` | health |
+| `unlock` · `lock` · `passwd` · `eject` | session & stick |
+| `stick clone <dir>` · `stick promote` | second copy / disaster recovery |
+| `setup [dir]` · `completion <shell>` · `man` | setup & tooling |
 
-Full reference: `man man/borgport.1` (or `borgport man | man -l -`).
+`backup`/`push` = `save`, and `restore`/`pull` = `get`.
 
-### Projects
+## Security
 
-- `new-project <name> [--path DIR] [--host H=P ...]` — `--path` sets this
-  project's directory on the **current** host; `--host laptop=/p` maps other
-  hosts (repeatable). With neither, the path is left pending.
-- `edit-project <name> [--path DIR] [--add-host H=P] [--remove-host H]` — set
-  or change host paths later (`--path` = current host).
+- **Three layers.** LUKS (the stick) → the vault (`vault.age`, your master
+  password, scrypt) → borg keyfile encryption (each project's repository).
+  Repository keys exist only inside the vault. The file lists and version
+  history in `meta/` are encrypted too, so a copy in a plain NAS folder leaks
+  no file names.
+- **Session.** After `unlock` (or the first password prompt), the decrypted
+  vault lives only in the memory of a small background process. It ends after
+  15 minutes idle, after 2 hours at the latest, or as soon as the stick is
+  removed (`settings.idle_minutes` / `max_minutes`). `lock` ends it now.
+- **Temporary data** (extracted files for `get`, `diff --content`, `browse`)
+  goes to RAM when there is room, otherwise to the encrypted stick. It never
+  goes to the host's disk. Every temp folder and key file is wiped on exit, on
+  Ctrl-C, and at the next start after a crash. `doctor` warns about
+  unencrypted swap.
+- **Destructive actions** (`cleanup`, `drop`, `project delete`) list exactly
+  what goes and need the master password plus typing the project name.
+- **Owner-only.** The stick belongs to your user id. If another PC uses a
+  different uid, borgport explains what to do (`sudo -u '#<uid>' -E …`).
+  It never changes ownership itself.
 
-### Backup & restore
+## Space
 
-- `backup [project] [--path P] [--all] [-m msg]` — archives are named
-  `{hostname}-{utc}`. `--all` backs up every active project mapped to the
-  current host.
-- `restore <project> [version] [--target P] [--tool T] [--force] [--mirror]` —
-  `version` is `latest` (default), a 1-based index, or an archive name. Shows a
-  **diff preview** first (see below), then asks before writing. `--mirror` also
-  deletes files absent from the version; the default merges.
+`borgport space` shows usage per project. Versions share unchanged data, so a
+version is cheap. `borgport cleanup` thins out old versions, **per PC**:
 
-#### How a restore reads the archive
+- everything from the last 7 days is kept;
+- then one version per day for 30 days;
+- then one per week for 26 weeks;
+- then one per month for 24 months.
 
-When **FUSE and rsync** are both available, the version is mounted and rsync
-applies it: nothing is extracted, and only files that actually differ are
-transferred. Since a restore usually changes a fraction of the tree, this is
-normally the fastest option by a wide margin — prefer it.
+It never deletes a PC's newest version, any PC's current version, or the
+newest safety versions. It always shows a preview first (`--dry-run` stops
+there). Per project: `borgport project keep webapp --monthly-months 60`.
 
-Without FUSE or rsync, borgport extracts instead. With `--force` (or on a first
-restore) it extracts straight into the target — one write pass. Otherwise it has
-to materialize the version into `state/restore/<project>` on the stick first,
-because the diff preview needs a tree to compare against; that path writes
-everything twice, so `--force` is markedly cheaper on a slow stick.
+## When the stick is lost or broken
 
-All three paths restore file modes and mtimes from the archive, replace
-read-only files correctly (`.git` object stores are full of 0444 files), and
-never dereference symlinks. Ownership is not restored — that would need root.
+One stick is a single point of failure, and the overview reminds you after 30
+days without a copy.
 
-### Diff preview (`diff_tool = auto|meld|delta|git|builtin`)
+- **Make a copy:** `borgport stick clone /media/$USER/STICK2` (a second stick)
+  or `borgport stick clone /mnt/nas/borgport-copy` (a folder). Run the same
+  command again to update it. The copy is **read-only**, so nobody accidentally
+  saves to two sticks.
+- **Stick lost:** take the copy, run its borgport, then `borgport stick
+  promote` (it checks the copy, then makes it the primary). Never save with
+  the old stick again. If it turns up, clone the new primary over it.
+- **Stick stolen:** without the LUKS passphrase *and* the master password the
+  data is unreadable.
+- **No copy at all:** every PC's project folders are still complete. Set up a
+  new stick and save from each PC again.
+- **Emergency without borgport:** the vault is a standard
+  [age](https://age-encryption.org) file (`age -d vault.age` with the master
+  password, `bin/age` is bundled). The repositories are plain borg 1.4 repos.
 
-`auto` picks the best available: **meld** (desktop) → **delta** (renders
-`git diff --no-index`) → **git** → a dependency-free **builtin** tree/content
-diff. So a restore preview works on a full desktop and on a bare console alike.
+## Configuration
 
-## Security model
+`config.toml` on the stick is commented. Every key is checked, so a typo is an
+error, never silently ignored. `borgport validate` re-checks everything.
+Projects, PCs and excludes are managed with commands, not by editing files.
 
-Three layers: **LUKS** (the stick) → **age vault** (the borg keys, one master
-password) → **borg keyfile** encryption (each repo). Repos use keyfile mode, so
-the key lives only in `vault.age` and is materialized to tmpfs (`BORG_KEY_FILE`)
-only for the duration of an operation.
+### Environment
 
-Destructive operations (`prune`, `delete-version`, `delete-project`, `compact`)
-always require re-entering the master password **and** typing the project name
-(or `all`) — the session cache is ignored for these.
+| variable | effect |
+|---|---|
+| `BORGPORT_MASTER` | master password for scripts/cron (no prompt; also satisfies the destructive-action password) |
+| `BORGPORT_NEW_MASTER` | new password for `passwd` in scripts |
+| `BORGPORT_ROOT` | use this stick folder instead of auto-detection |
 
-## Retention
+### Exit status
 
-Global default in `config.toml` (`[defaults].keep`), overridable per project.
-`keep = { last = 30 }` keeps the newest 30 versions; the tiered form
-`{ daily = 7, weekly = 4, monthly = 6 }` mirrors borg. `prune` runs **per host**
-(`--glob-archives {hostname}-*`) so each host keeps its own history. Pruning is
-never automatic.
+`0` ok · `1` error · `2` finished with warnings (e.g. unreadable files skipped)
+· `3` declined / nothing changed on purpose (e.g. `get` refused because of
+local changes) · `4` locked and no password available · `130` interrupted
 
-## Cache
-
-`cache = "stick" | "host" | "tmpfs"` (global, per-project overridable). Because
-the stick is only ever attached to one host at a time, a shared cache on the
-stick avoids borg's multi-client resync penalty — see
-[`docs/cache-behaviour.md`](docs/cache-behaviour.md) for the measured evidence.
-
-## Meta backup (protect the keys)
-
-The single stick is a single point of failure, and losing `vault.age` loses
-every repo. Mitigate it:
-
-- `snapshot-meta` — versioned snapshot of `config/`, `activate.sh`, `vault.age`
-  and `bin/` into an unencrypted `_meta` repo.
-- `export-meta <dest>` — a plain `tar.gz` of config + vault for an off-stick
-  copy that needs no borg to restore.
-
-## Building & packaging
-
-Requires the Rust toolchain, the musl target, and (for tests) `borg`/`age`.
+### Scripting example
 
 ```bash
-make            # full local gate: fmt-check, clippy, tests, cargo-audit, cargo-deny
-make release    # static musl binary
-make man        # regenerate man/borgport.1
-make package    # build the portable release tarball (bundles the tool binaries)
+BORGPORT_MASTER="$(pass show borgport)" borgport save --all -m nightly
 ```
 
-`make package` downloads pinned, portable builds of `borg`, `age`, `delta` and
-`difft` into `bin/`; set `BUNDLE_TOOLS=0` to skip that and supply them yourself.
+## Building
 
-## License
+Requires Rust (with the musl target for a static binary) and, for the tests,
+`borg` 1.4.
 
-Unpublished application (`publish = false`); all dependencies are permissively
-licensed (enforced by `cargo deny`).
+```bash
+make            # fmt-check, clippy -D warnings, tests (real borg), cargo-audit, cargo-deny
+make release    # static musl binary
+make man        # regenerate man/borgport.1
+make package    # borgport-<version>-x86_64.tgz with borg, age, delta, difft bundled
+```
+
+[`docs/cache-behaviour.md`](docs/cache-behaviour.md) explains why borg's
+cache lives on the stick (no re-sync when switching PCs).

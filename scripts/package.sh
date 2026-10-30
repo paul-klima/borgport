@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 #
 # Build the portable borgport release bundle:
-#   borgport-<version>-x86_64.tgz  →  unpack onto a stick, then `borgport init`.
+#   borgport-<version>-x86_64.tgz  →  unpack onto a stick, then `borgport/borgport setup`.
 #
-# Bundles the borgport binary + activate.sh + config templates + docs + man
-# page, and (unless BUNDLE_TOOLS=0) downloads pinned, portable builds of the
+# Bundles the borgport binary + activate.sh + docs + man page, and (unless BUNDLE_TOOLS=0) downloads pinned, portable builds of the
 # helper tools (borg, age, delta, difft) into bin/.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -19,17 +18,16 @@ AGE_VER="1.2.1"
 DELTA_VER="0.18.2"
 
 rm -rf dist
-mkdir -p "$DIST/bin" "$DIST/config" "$DIST/docs" "$DIST/man"
+mkdir -p "$DIST/bin" "$DIST/docs" "$DIST/man"
 
 echo "==> building borgport ($TARGET)"
 cargo build --release --target "$TARGET"
-cp "target/$TARGET/release/borgport" "$DIST/bin/"
+cp "target/$TARGET/release/borgport" "$DIST/borgport"
+ln -s borgport "$DIST/bp"
 
 echo "==> assembling bundle"
 cp assets/activate.sh "$DIST/"
 chmod +x "$DIST/activate.sh"   # so `./activate.sh` hits the source-me guard
-cp templates/config.toml "$DIST/config/config.toml"
-cp templates/projects.toml "$DIST/config/projects.toml"
 cp README.md "$DIST/"
 cp docs/*.md "$DIST/docs/" 2>/dev/null || true
 cp man/borgport.1 "$DIST/man/" 2>/dev/null || true

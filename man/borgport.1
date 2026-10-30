@@ -4,7 +4,7 @@
 .SH NAME
 borgport \- Portable USB\-stick backup manager wrapping BorgBackup
 .SH SYNOPSIS
-\fBborgport\fR [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] <\fIsubcommands\fR>
+\fBborgport\fR [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fIsubcommands\fR]
 .SH DESCRIPTION
 Portable USB\-stick backup manager wrapping BorgBackup
 .SH OPTIONS
@@ -16,85 +16,87 @@ Print help
 Print version
 .SH SUBCOMMANDS
 .TP
-borgport\-init(1)
-Initialise a fresh stick: structure, config, vault, marker
-.TP
-borgport\-unlock(1)
-Unlock the vault for this session (master password)
-.TP
-borgport\-change\-password(1)
-Change the vault master password (re\-encrypts the vault)
-.TP
-borgport\-lock(1)
-Lock the session, wiping cached keys
-.TP
 borgport\-status(1)
-Show stick, session and project status
+Overview of every project on this PC (same as running without a command)
 .TP
-borgport\-new\-project(1)
-Create a new project: repo + key + config entry
+borgport\-save(1)
+Save a project as a new version (the project you\*(Aqre in, if not named)
 .TP
-borgport\-edit\-project(1)
-Edit a project\*(Aqs host→path whitelist
+borgport\-get(1)
+Bring a version onto this PC (default: the latest, into the project folder)
 .TP
-borgport\-list\-projects(1)
-List all projects and their availability on the current host
+borgport\-undo(1)
+Go back to the state before the last `get` (or `undo`)
 .TP
-borgport\-archive\-project(1)
-Archive (deactivate) a project; data is kept, drops from \-\-all
-.TP
-borgport\-delete\-project(1)
-Delete a project\*(Aqs repo and config entry. [DESTRUCTIVE]
-.TP
-borgport\-backup(1)
-Back up a project from the current host
-.TP
-borgport\-restore(1)
-Restore/transfer a project version to the current host (diff preview first)
-.TP
-borgport\-list\-versions(1)
-List versions (archives) of a project
+borgport\-log(1)
+List versions: number, age, PC, changes, note — and which one is here
 .TP
 borgport\-diff(1)
-Diff two versions of a project
+Compare: this folder vs latest (default), or two versions (`here` = this folder)
 .TP
-borgport\-mount(1)
-Mount a project version as a filesystem (FUSE)
+borgport\-browse(1)
+Look inside a version (FUSE mount, or a temporary read\-only copy)
 .TP
-borgport\-umount(1)
-Unmount a mounted project
+borgport\-project(1)
+Manage projects
 .TP
-borgport\-info(1)
-Show repository info/stats for a project
+borgport\-machine(1)
+Manage the PCs known to this stick
+.TP
+borgport\-cleanup(1)
+Free space: delete old versions per the retention policy, then compact
+.TP
+borgport\-drop(1)
+Delete one version (e.g. one that contains a secret by mistake)
+.TP
+borgport\-space(1)
+Space used per project and free space on the stick
 .TP
 borgport\-check(1)
-Verify repository integrity for a project
+Verify the repositories (`\-\-full` reads all data — slow)
 .TP
-borgport\-prune(1)
-Apply retention, pruning old versions (per host). [DESTRUCTIVE]
-.TP
-borgport\-delete\-version(1)
-Delete a specific version. [DESTRUCTIVE]
-.TP
-borgport\-compact(1)
-Compact a repository to reclaim freed space. [DESTRUCTIVE]
-.TP
-borgport\-export\-meta(1)
-Export config + vault as a plain tarball (bootstrap\-safe copy)
-.TP
-borgport\-snapshot\-meta(1)
-Snapshot config + binaries into the internal _meta repo
+borgport\-validate(1)
+Check all configuration and meta data for consistency
 .TP
 borgport\-doctor(1)
-Show tool versions and environment diagnostics
+Check this PC: tools, temp space, swap, permissions, clock
+.TP
+borgport\-setup(1)
+Create a new stick in DIR (a mounted, LUKS\-encrypted stick; default: next to this binary)
+.TP
+borgport\-unlock(1)
+Unlock for this session (15 min idle / 2 h max by default)
+.TP
+borgport\-lock(1)
+Lock now (forget the cached keys)
+.TP
+borgport\-passwd(1)
+Change the master password
+.TP
+borgport\-eject(1)
+Offer to save changed projects, lock, then unmount and close the stick
+.TP
+borgport\-stick(1)
+Second copy of the stick (another stick or a folder on a PC/NAS)
 .TP
 borgport\-completion(1)
-Generate a shell completion script (source it from activate.sh)
+Print a shell completion script
 .TP
 borgport\-man(1)
-Generate the man page (roff) to stdout
+Print the man page (roff)
 .TP
 borgport\-help(1)
 Print this message or the help of the given subcommand(s)
+.SH EXTRA
+Everyday use:
+  borgport                 overview: every project\*(Aqs state on this PC + what to do next
+  borgport save \-m "msg"   save the project you\*(Aqre in as a new version
+  borgport get             bring this PC\*(Aqs copy up to the latest version
+  borgport log             versions, which PC made them, which one is here
+  borgport diff            what differs between this folder and the latest version
+  borgport eject           save leftovers, lock and safely remove the stick
+
+Versions: #12 (number), 12, latest, or a PC name (= that PC\*(Aqs latest).
+Run `borgport <command> \-\-help` for details.
 .SH VERSION
 v0.4.0
