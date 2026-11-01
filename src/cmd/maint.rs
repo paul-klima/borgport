@@ -384,29 +384,61 @@ fn repair_meta(ctx: &Ctx, vault: &Vault, name: &str) -> Result<()> {
 }
 
 pub fn doctor() -> Result<()> {
+    use crate::style::{green, yellow};
+    let ok = green("✓");
+    let warn = yellow("⚠");
+    // Open the stick first: that puts its bin/ on PATH, so we report the
+    // same tools the commands will use.
+    let ctx = stick::Ctx::open();
     println!("borgport {}", env!("CARGO_PKG_VERSION"));
     println!("hostname: {}", util::hostname());
+    let from = |t: &str| match (util::which_path(t), &ctx) {
+        (Some(p), Ok(c)) if p.starts_with(&c.stick.root) => " (from the stick)".to_string(),
+        (Some(p), _) => format!(" ({})", p.display()),
+        _ => String::new(),
+    };
     let tool = |t: &str, why: &str| match util::tool_version(t) {
-        Some(v) => println!("  ✓ {t}: {v}"),
+        Some(v) => println!("  {ok} {t}: {v}{}", from(t)),
         None => println!("  · {t}: not found — {why}"),
     };
     println!("tools:");
-    tool("borg", "REQUIRED (put it in the stick's bin/)");
+    match util::tool_version("borg") {
+        Some(v) => {
+            let ver: Vec<u32> = v
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("")
+                .split('.')
+                .filter_map(|x| x.parse().ok())
+                .collect();
+            if ver.as_slice() < [1, 4].as_slice() {
+                println!("  {warn} borg: {v}{} — borgport is tested with borg 1.4; put the bundled borg into the stick's bin/", from("borg"));
+            } else {
+                println!("  {ok} borg: {v}{}", from("borg"));
+            }
+        }
+        None => println!(
+            "  {} borg: not found — REQUIRED (put it into the stick's bin/)",
+            crate::style::red("✗")
+        ),
+    }
     tool("git", "used for unpushed-commit warnings and content diffs");
     tool("delta", "nicer content diffs");
     tool(
         "udisksctl",
         "needed for `eject` to unmount and close the stick",
     );
-    if Path::new("/dev/fuse").exists() {
-        println!("  ✓ FUSE: available (`browse` mounts versions)");
+    if crate::borg::fuse_supported() {
+        println!("  {ok} FUSE: borg can mount (`browse` mounts versions)");
+    } else if Path::new("/dev/fuse").exists() {
+        println!("  · FUSE: this borg has no FUSE support (`browse` makes a temporary copy instead;\n      the bundled borg or a distro borg with python3-llfuse/pyfuse3 can mount)");
     } else {
-        println!("  · FUSE: missing (`browse` makes a temporary copy instead)");
+        println!("  · FUSE: /dev/fuse missing (`browse` makes a temporary copy instead)");
     }
     println!("temporary space (plaintext only ever goes to RAM or the stick):");
     match crate::tmp::runtime_dir() {
         Ok(d) => println!(
-            "  ✓ RAM: {} free in {}",
+            "  {ok} RAM: {} free in {}",
             output::bytes(crate::fsutil::free_bytes(&d).unwrap_or(0)),
             d.display()
         ),
@@ -419,13 +451,15 @@ pub fn doctor() -> Result<()> {
                 || dev.starts_with("/dev/mapper/")
                 || dev.contains("zram");
             if safe {
-                println!("  ✓ swap {dev}: encrypted/compressed");
+                println!("  {ok} swap {dev}: encrypted/compressed");
             } else {
-                println!("  ⚠ swap {dev} looks unencrypted — RAM contents (incl. temp files) could land on disk");
+                println!("  {warn} swap {dev} looks unencrypted — RAM contents (incl. temp files) could land on disk");
             }
         }
     }
-    match stick::Ctx::open() {
+    println!("terminal:");
+    terminal_info();
+    match ctx {
         Ok(ctx) => {
             println!(
                 "stick: {} ({:?}, PC `{}`)",
@@ -442,7 +476,7 @@ pub fn doctor() -> Result<()> {
             if opts.contains("noexec") {
                 println!("  ⚠ mounted noexec — run borgport via: bash -c 'cp {}/borgport /tmp/ && /tmp/borgport'", ctx.stick.root.display());
             }
-            if let Ok(vault) = ctx.vault() {
+            if let Some(vault) = ctx.vault_if_unlocked() {
                 let mut newest = 0;
                 for n in ctx.projects.projects.keys() {
                     if let Ok(vs) = ctx.meta(n, &vault).and_then(|m| m.versions()) {
@@ -460,4 +494,53 @@ pub fn doctor() -> Result<()> {
         Err(e) => println!("stick: {e:#}"),
     }
     Ok(())
+}
+
+/// What doctor knows about the terminal (colours, progress, prompt).
+fn terminal_info() {
+    use std::io::IsTerminal;
+    let term = std::env::var("TERM").unwrap_or_default();
+    let prog = std::env::var("TERM_PROGRAM").unwrap_or_default();
+    let name = if std::env::var_os("KITTY_WINDOW_ID").is_some() || term == "xterm-kitty" {
+        "kitty".to_string()
+    } else if std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some() || term == "xterm-ghostty" {
+        "ghostty".to_string()
+    } else if !prog.is_empty() {
+        prog
+    } else if term.is_empty() {
+        "unknown".into()
+    } else {
+        term.clone()
+    };
+    let colour = if std::env::var_os("NO_COLOR").is_some() {
+        "off (NO_COLOR)"
+    } else if term == "dumb" {
+        "off (TERM=dumb)"
+    } else if std::io::stdout().is_terminal() {
+        "on"
+    } else {
+        "off (not a terminal)"
+    };
+    println!("  · {name} (TERM={term}) · colours {colour} · progress lines on stderr when it is a terminal");
+    let shell = std::env::var("SHELL").unwrap_or_default();
+    let activated = std::env::var_os("BORGPORT_ACTIVE").is_some();
+    println!(
+        "  · shell {} · {}",
+        if shell.is_empty() { "unknown" } else { &shell },
+        if activated {
+            "activate.sh loaded (completion + prompt)"
+        } else {
+            "activate.sh not loaded — `source <stick>/borgport/activate.sh` for completion + prompt"
+        }
+    );
+    let utf8 = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+        .is_some_and(|v| v.to_uppercase().contains("UTF-8") || v.to_uppercase().contains("UTF8"));
+    if !utf8 {
+        println!(
+            "  {} locale is not UTF-8 — symbols like ✓ → · may show as garbage",
+            crate::style::yellow("⚠")
+        );
+    }
 }

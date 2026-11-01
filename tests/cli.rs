@@ -174,6 +174,7 @@ fn session_agent_serves_vault_and_locks() {
 fn session_expires_when_idle() {
     let s = Stick::new();
     s.with_project();
+    s.ok("A", &["lock"]);
     let mut c = s.cmd("A", &["unlock"], Some(PW));
     c.env("BORGPORT_TEST_IDLE_SECS", "1");
     assert!(c.output().unwrap().status.success());
@@ -184,6 +185,7 @@ fn session_expires_when_idle() {
 #[test]
 fn wrong_password_is_clear() {
     let s = Stick::new();
+    s.ok("A", &["lock"]);
     let o = s.raw("A", &["unlock"], Some("nope"));
     assert!(!o.status.success());
     assert!(err(&o).contains("wrong master password"));
@@ -514,6 +516,78 @@ fn log_shows_machines_and_positions_diff_shows_changes() {
 }
 
 #[test]
+fn diff_reads_like_git_and_takes_versions_in_the_folder() {
+    let s = Stick::new();
+    let a = s.with_project();
+    write(&a.join("NEW.md"), "n");
+    fs::remove_file(a.join("README.md")).unwrap();
+    // default: latest → this folder, so a new file is `+` and a deleted one `-`
+    let mut c = s.cmd("A", &["diff"], Some(PW));
+    c.current_dir(&a);
+    let d = out(&c.output().unwrap());
+    assert!(d.contains("+ NEW.md") && d.contains("- README.md"), "{d}");
+    assert!(d.contains("1 added") && d.contains("in this folder"), "{d}");
+    // inside the folder, `diff #1` means version #1 of this project
+    let mut c = s.cmd("A", &["diff", "#1"], Some(PW));
+    c.current_dir(&a);
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(out(&o).contains("+ NEW.md"), "{}", out(&o));
+    // `here` as the old side reverses it (what `get` would do)
+    let d = s.ok("A", &["diff", "webapp", "here", "latest"]);
+    assert!(d.contains("- NEW.md") && d.contains("+ README.md"), "{d}");
+}
+
+#[test]
+fn keep_without_options_only_shows() {
+    let s = Stick::new();
+    s.with_project();
+    let before = read(&s.root.join("projects.toml"));
+    let o = s.ok("A", &["project", "keep", "webapp"]);
+    assert!(
+        o.contains("default from") && o.contains("--monthly-months"),
+        "{o}"
+    );
+    assert_eq!(before, read(&s.root.join("projects.toml")));
+    let o = s.ok(
+        "A",
+        &["project", "keep", "webapp", "--monthly-months", "60"],
+    );
+    assert!(
+        o.contains("60 months") && o.contains("set for this project"),
+        "{o}"
+    );
+}
+
+#[test]
+fn unlock_while_unlocked_needs_no_password() {
+    let s = Stick::new();
+    s.ok("A", &["unlock"]);
+    let o = s.raw("A", &["unlock"], None);
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(out(&o).contains("already unlocked"), "{}", out(&o));
+}
+
+#[test]
+fn undo_explains_itself() {
+    let s = Stick::new();
+    s.with_project();
+    let o = s.on("A", &["undo", "webapp"]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("takes back a `get`"), "{}", err(&o));
+}
+
+#[test]
+fn man_page_covers_subcommands() {
+    let o = Command::new(BIN).arg("man").output().unwrap();
+    let m = out(&o);
+    assert!(
+        m.contains(".SS \"borgport get\"") && m.contains("EXIT STATUS"),
+        "{m}"
+    );
+}
+
+#[test]
 fn cleanup_dry_run_and_drop_respect_protection() {
     let s = Stick::new();
     let a = s.with_project();
@@ -623,6 +697,22 @@ fn eject_without_unmount_locks() {
     let o = c.output().unwrap();
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(s.raw("A", &["log", "webapp"], None).status.code(), Some(4));
+}
+
+#[test]
+fn eject_while_locked_asks_no_password() {
+    let s = Stick::new();
+    s.with_project();
+    s.ok("A", &["lock"]);
+    let mut c = s.cmd("A", &["eject"], None);
+    c.env("BORGPORT_TEST_NO_UNMOUNT", "1").current_dir("/");
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(
+        out(&o).contains("not checking for unsaved changes"),
+        "{}",
+        out(&o)
+    );
 }
 
 #[test]

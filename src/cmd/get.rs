@@ -32,9 +32,9 @@ pub struct GetOpts {
     pub exact: bool,
 }
 
-pub fn get(project: Option<String>, o: GetOpts) -> Result<()> {
+pub fn get(project: Option<String>, mut o: GetOpts) -> Result<()> {
     let ctx = Ctx::open()?;
-    let name = ctx.resolve_project(project)?;
+    let name = ctx.resolve_project_versions(project, &mut [&mut o.version])?;
     if o.to.is_none() && !o.dry_run {
         ctx.stick.require_primary()?;
     }
@@ -712,7 +712,10 @@ pub fn undo(project: Option<String>) -> Result<()> {
         return undo_to(&ctx, &vault, &lock, &name, back, j.target, j.base_before);
     }
     let ws = meta.workspace(&ctx.machine)?.unwrap_or_default();
-    let u = ws.undo.context("nothing to undo — no get on this PC yet")?;
+    let u = ws.undo.context(
+        "nothing to undo — `undo` takes back a `get`, and there was none for this project on this PC yet.\n\
+         to throw away local changes since the last save: borgport get --overwrite (that can be undone)",
+    )?;
     let back = u
         .safety
         .or(u.base_before)
@@ -773,5 +776,13 @@ fn undo_to(
     });
     let _ = base_before;
     meta.save_workspace(&ctx.machine, &ws)?;
+    println!(
+        "undone — `{name}` is back to #{back}{}. Run `borgport undo` again to redo (back to #{from}).",
+        if target.kind == crate::meta::VersionKind::Safety {
+            " (your state before the get)"
+        } else {
+            ""
+        }
+    );
     Ok(())
 }

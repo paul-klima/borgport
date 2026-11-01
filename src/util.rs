@@ -105,9 +105,15 @@ pub fn tool_version(cmd: &str) -> Option<String> {
 
 /// Whether `bin` exists on PATH.
 pub fn which(bin: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|d| d.join(bin).is_file()))
-        .unwrap_or(false)
+    which_path(bin).is_some()
+}
+
+/// Where `bin` is found on PATH.
+pub fn which_path(bin: &str) -> Option<std::path::PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|d| d.join(bin))
+        .find(|p| p.is_file())
 }
 
 #[cfg(test)]

@@ -87,11 +87,11 @@ pub fn status(project: Option<String>, verify: bool, json_out: bool) -> Result<(
             state = format!("{state} ({})", v.changes.len() + usize::from(v.ref_change));
         }
         println!(
-            "  {:<w$}  {:<16} {:<22} {}",
-            v.name,
-            state,
+            "  {}  {} {:<22} {}",
+            crate::style::pad(&crate::style::bold(&v.name), w),
+            crate::style::pad(&v.state.styled(&state), 16),
             format!("{here} → {latest}"),
-            v.state.hint(&v.name)
+            crate::style::cyan(&v.state.hint(&v.name))
         );
     }
     let archived = ctx
@@ -115,8 +115,12 @@ fn header(ctx: &Ctx) {
         .map(|f| 100 - f)
         .unwrap_or(0);
     let session = match crate::agent::status(&ctx.stick.info.set_id) {
-        Some((idle, max)) => format!("unlocked ({}m idle left, {}m max)", idle / 60, max / 60),
-        None => "locked".into(),
+        Some((idle, max)) => crate::style::green(&format!(
+            "unlocked ({}m idle left, {}m max)",
+            idle / 60,
+            max / 60
+        )),
+        None => crate::style::yellow("locked"),
     };
     println!(
         "PC `{}` · stick {} · {} free ({used_pct}% used) · {session}",
@@ -125,10 +129,15 @@ fn header(ctx: &Ctx) {
         output::bytes(free)
     );
     if ctx.stick.info.role == crate::config::Role::Replica {
-        println!("⚠ this is a read-only replica");
+        println!("{}", crate::style::yellow("⚠ this is a read-only replica"));
     }
     if used_pct >= 80 {
-        println!("⚠ the stick is {used_pct}% full — `borgport space`, `borgport cleanup`");
+        println!(
+            "{}",
+            crate::style::yellow(&format!(
+                "⚠ the stick is {used_pct}% full — `borgport space`, `borgport cleanup`"
+            ))
+        );
     }
     let days = ctx.cfg.settings.clone_reminder_days;
     if days > 0 && ctx.stick.info.role == crate::config::Role::Primary {
@@ -138,13 +147,22 @@ fn header(ctx: &Ctx) {
                 Some(t) => format!("last copy {}", output::age(t)),
                 None => "never copied".into(),
             };
-            println!("⚠ this stick is your only copy ({when}) — `borgport stick clone <dir>`");
+            println!(
+                "{}",
+                crate::style::yellow(&format!(
+                    "⚠ this stick is your only copy ({when}) — `borgport stick clone <dir>`"
+                ))
+            );
         }
     }
 }
 
 fn detail(ctx: &Ctx, v: &View, name: &str) -> Result<()> {
-    println!("{name}: {}", v.state.label());
+    println!(
+        "{}: {}",
+        crate::style::bold(name),
+        v.state.styled(v.state.label())
+    );
     match &v.path {
         Some(p) => println!("  folder here:  {}", p.display()),
         None => println!("  folder here:  (none yet)"),
@@ -178,7 +196,7 @@ fn detail(ctx: &Ctx, v: &View, name: &str) -> Result<()> {
     }
     let hint = v.state.hint(name);
     if !hint.is_empty() {
-        println!("next: {hint}");
+        println!("next: {}", crate::style::cyan(&hint));
     }
     Ok(())
 }
@@ -276,10 +294,10 @@ pub fn log(
         let prev = all_seqs.range(..v.seq).next_back().copied();
         let mut tags = Vec::new();
         if Some(v.seq) == latest {
-            tags.push("latest".to_string());
+            tags.push(crate::style::bold("latest"));
         }
         if let Some(who) = at.get(&v.seq) {
-            tags.push(format!("← {}", who.join(", ")));
+            tags.push(crate::style::green(&format!("← {}", who.join(", "))));
         }
         if let Some(p) = v.parent.filter(|p| Some(*p) != prev) {
             tags.push(format!("based on #{p}"));
@@ -327,24 +345,27 @@ pub fn diff(
     all: bool,
 ) -> Result<()> {
     let ctx = Ctx::open()?;
-    let name = ctx.resolve_project(project)?;
+    let (mut from, mut to) = (from, to);
+    let name = ctx.resolve_project_versions(project, &mut [&mut from, &mut to])?;
     let vault = ctx.vault()?;
     let meta = ctx.meta(&name, &vault)?;
     let vs = meta.versions()?;
+    let side_here = || -> Result<Side> {
+        let p = ctx.path_here(&name).with_context(|| format!("`{name}` has no folder on this PC — compare two versions: borgport diff {name} #A #B"))?;
+        if !p.is_dir() {
+            bail!("folder {} is missing", p.display());
+        }
+        Ok(Side::Here(p))
+    };
     let side = |spec: Option<&str>, default_here: bool| -> Result<Side> {
         match spec {
-            Some("here") | None if default_here => {
-                let p = ctx.path_here(&name).with_context(|| format!("`{name}` has no folder on this PC — compare two versions: borgport diff {name} #A #B"))?;
-                if !p.is_dir() {
-                    bail!("folder {} is missing", p.display());
-                }
-                Ok(Side::Here(p))
-            }
+            Some("here") => side_here(),
+            None if default_here => side_here(),
             other => Ok(Side::Version(resolve(&vs, &ctx.machines, other)?.clone())),
         }
     };
-    let a = side(from.as_deref(), true)?;
-    let b = side(to.as_deref(), false)?;
+    let a = side(from.as_deref(), false)?;
+    let b = side(to.as_deref(), true)?;
     let ex = super::excludes_for(&ctx, &name)?;
     let cache = meta.workspace_index(&ctx.machine)?;
     let load = |s: &Side| -> Result<Index> {
@@ -369,6 +390,7 @@ pub fn diff(
         Side::Version(v) => describe(v, &ctx.machines),
     };
     println!("{} → {}", title(&a), title(&b));
+    let here_new = matches!(b, Side::Here(_));
     let only: Vec<RelPath> = paths
         .iter()
         .map(|p| p.trim_end_matches('/').as_bytes().to_vec())
@@ -410,11 +432,13 @@ pub fn diff(
             '-' => del += 1,
             _ => chg += 1,
         }
-        println!(
-            "  {mark} {}{}",
-            scan::show(k),
-            if is_dir { "/" } else { "" }
-        );
+        let line = format!("{mark} {}{}", scan::show(k), if is_dir { "/" } else { "" });
+        let line = match mark {
+            '+' => crate::style::green(&line),
+            '-' => crate::style::red(&line),
+            _ => crate::style::yellow(&line),
+        };
+        println!("  {line}");
         if !is_dir {
             changed_files.push(k.clone());
         }
@@ -431,7 +455,14 @@ pub fn diff(
         println!("  no differences{hidden}");
         return Ok(());
     }
-    println!("{chg} changed · {add} added · {del} removed{hidden}");
+    let summary = format!("{add} added · {chg} changed · {del} removed");
+    if here_new {
+        println!("{summary} in this folder{hidden}");
+    } else if matches!(a, Side::Here(_)) {
+        println!("{summary} from this folder to that version{hidden}");
+    } else {
+        println!("{summary}{hidden}");
+    }
     if content && !changed_files.is_empty() {
         show_content(&ctx, &vault, &name, &a, &b, &changed_files)?;
     }
@@ -489,42 +520,96 @@ fn show_content(
 
 // --- browse ------------------------------------------------------------
 
-pub fn browse(project: Option<String>, version: Option<String>) -> Result<()> {
+pub fn browse(project: Option<String>, version: Option<String>, all: bool) -> Result<()> {
     let ctx = Ctx::open()?;
-    let name = ctx.resolve_project(project)?;
+    let mut version = version;
+    let name = ctx.resolve_project_versions(project, &mut [&mut version])?;
     let vault = ctx.vault()?;
     let meta = ctx.meta(&name, &vault)?;
     let vs = meta.versions()?;
-    let v = resolve(&vs, &ctx.machines, version.as_deref())?.clone();
+    let chosen: Vec<crate::meta::Version> = if all {
+        if vs.list.is_empty() {
+            bail!("no versions yet — run `borgport save` first");
+        }
+        vs.list.clone()
+    } else {
+        vec![resolve(&vs, &ctx.machines, version.as_deref())?.clone()]
+    };
+    let folder = |v: &crate::meta::Version| {
+        let tag = match v.kind.tag() {
+            "" => String::new(),
+            t => format!("-{t}"),
+        };
+        format!("{}-{}{tag}", v.seq, ctx.machines.label(&v.machine))
+    };
     let borg = open_borg(&ctx, &vault, &name)?;
-    if Path::new("/dev/fuse").exists() {
+    let here = ctx.path_here(&name).filter(|p| p.is_dir());
+    let what = if all {
+        format!("all {} versions of `{name}`", chosen.len())
+    } else {
+        describe(&chosen[0], &ctx.machines)
+    };
+    if crate::borg::fuse_supported() {
         let mnt = crate::tmp::TmpDir::secret()?;
-        let at = mnt.path().join(format!("{name}-{}", v.seq));
-        std::fs::create_dir_all(&at)?;
-        match borg.mount(&v.archive, &at) {
-            Ok(()) => {
-                println!(
-                    "{} mounted read-only at:\n  {}",
-                    describe(&v, &ctx.machines),
-                    at.display()
-                );
-                let _ = util::prompt_line("press Enter to unmount … ");
-                borg.umount(&at)?;
-                return Ok(());
+        let raw = mnt.path().join("mnt");
+        std::fs::create_dir_all(&raw)?;
+        let shown = if all {
+            borg.mount_all(&raw)?;
+            crate::signals::register_mount(&raw);
+            // Friendly names next to borg's archive names: 3-laptop → mnt/v3-laptop-1a2b
+            let view = mnt.path().join(&name);
+            std::fs::create_dir_all(&view)?;
+            for v in &chosen {
+                let _ = std::os::unix::fs::symlink(raw.join(&v.archive), view.join(folder(v)));
             }
-            Err(e) => eprintln!("note: FUSE mount failed ({e:#}); making a temporary copy instead"),
+            if let Some(h) = &here {
+                let _ = std::os::unix::fs::symlink(h, view.join("here"));
+            }
+            view
+        } else {
+            borg.mount(&chosen[0].archive, &raw)?;
+            crate::signals::register_mount(&raw);
+            raw.clone()
+        };
+        println!("{what} mounted read-only at:\n  {}", shown.display());
+        if all && here.is_some() {
+            println!(
+                "  (`here` = this PC's folder, for comparing — e.g. meld {0}/{1} {0}/here)",
+                shown.display(),
+                folder(chosen.last().unwrap())
+            );
+        }
+        let _ = util::prompt_line("press Enter to unmount … ");
+        borg.umount(&raw)?;
+        crate::signals::unregister_mount(&raw);
+        return Ok(());
+    }
+    eprintln!("note: this borg can't mount (no FUSE support — see `borgport doctor`); making a temporary copy instead");
+    let needed: u64 = chosen.iter().map(|v| v.bytes).sum();
+    let tmp = crate::tmp::TmpDir::new(&ctx.stick.root, needed)?;
+    let base = tmp.path().join(&name);
+    let log = super::log_path(&ctx, "browse", &name);
+    for v in &chosen {
+        let at = if all {
+            base.join(folder(v))
+        } else {
+            base.clone()
+        };
+        if all {
+            eprintln!("copying #{} …", v.seq);
+        }
+        borg.extract(&v.archive, &at, None, &log)?;
+    }
+    if all {
+        if let Some(h) = &here {
+            let _ = std::os::unix::fs::symlink(h, base.join("here"));
         }
     }
-    let tmp = crate::tmp::TmpDir::new(&ctx.stick.root, v.bytes)?;
-    let at = tmp.path().join(format!("{name}-{}", v.seq));
-    let log = super::log_path(&ctx, "browse", &name);
-    borg.extract(&v.archive, &at, None, &log)?;
     println!(
-        "{} copied to {} ({}):\n  {}",
-        describe(&v, &ctx.machines),
+        "{what} copied to {} ({}):\n  {}",
         if tmp.in_ram { "RAM" } else { "the stick" },
-        output::bytes(v.bytes),
-        at.display()
+        output::bytes(needed),
+        base.display()
     );
     println!("(this copy is deleted when you press Enter — changes there are not kept)");
     let _ = util::prompt_line("press Enter when done … ");

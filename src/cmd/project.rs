@@ -26,13 +26,19 @@ pub fn project(cmd: ProjectCmd) -> Result<()> {
             daily_days,
             weekly_weeks,
             monthly_months,
+            safety_days,
+            safety_min,
             reset,
         } => keep(
             project,
-            all_days,
-            daily_days,
-            weekly_weeks,
-            monthly_months,
+            [
+                all_days,
+                daily_days,
+                weekly_weeks,
+                monthly_months,
+                safety_days,
+                safety_min,
+            ],
             reset,
         ),
     }
@@ -273,6 +279,9 @@ fn exclude(cmd: ExcludeCmd) -> Result<()> {
             let name = ctx.resolve_project(project)?;
             let p = ctx.projects.get(&name)?;
             println!("never saved for `{name}` (globs relative to the project folder):");
+            if p.excludes(&ctx.cfg).is_empty() && p.include.is_empty() {
+                println!("  (nothing)");
+            }
             for e in p.excludes(&ctx.cfg) {
                 let origin = if p.exclude.contains(&e) {
                     "project"
@@ -284,6 +293,11 @@ fn exclude(cmd: ExcludeCmd) -> Result<()> {
             for i in &p.include {
                 println!("  {i:<30} (default — switched off for this project)");
             }
+            println!(
+                "this project:  borgport project exclude add|rm {name} <pattern>\n\
+                 all projects:  [defaults] exclude in {}",
+                ctx.stick.root.join("config.toml").display()
+            );
         }
         ExcludeCmd::Add { project, pattern } => {
             ctx.stick.require_primary()?;
@@ -323,51 +337,73 @@ fn exclude(cmd: ExcludeCmd) -> Result<()> {
     Ok(())
 }
 
-fn keep(
-    project: String,
-    all: Option<u32>,
-    daily: Option<u32>,
-    weekly: Option<u32>,
-    monthly: Option<u32>,
-    reset: bool,
-) -> Result<()> {
+fn keep(project: Option<String>, set: [Option<u32>; 6], reset: bool) -> Result<()> {
     let mut ctx = Ctx::open()?;
-    ctx.stick.require_primary()?;
-    let _lock = ctx.stick.lock()?;
-    ctx.reload_projects()?;
-    let default = ctx.cfg.defaults.keep.clone();
-    let p = ctx.projects.get_mut(&project)?;
-    if reset {
-        p.keep = None;
-    } else {
-        let mut k: Keep = p.keep.clone().unwrap_or(default);
-        if let Some(v) = all {
-            k.all_days = v;
+    let project = ctx.resolve_project(project)?;
+    let changing = reset || set.iter().any(Option::is_some);
+    if changing {
+        ctx.stick.require_primary()?;
+        let _lock = ctx.stick.lock()?;
+        ctx.reload_projects()?;
+        let default = ctx.cfg.defaults.keep.clone();
+        let p = ctx.projects.get_mut(&project)?;
+        if reset {
+            p.keep = None;
+        } else {
+            let mut k: Keep = p.keep.clone().unwrap_or(default);
+            let fields = [
+                &mut k.all_days,
+                &mut k.daily_days,
+                &mut k.weekly_weeks,
+                &mut k.monthly_months,
+                &mut k.safety_days,
+                &mut k.safety_min,
+            ];
+            for (f, v) in fields.into_iter().zip(set) {
+                if let Some(v) = v {
+                    *f = v;
+                }
+            }
+            p.keep = Some(k);
         }
-        if let Some(v) = daily {
-            k.daily_days = v;
-        }
-        if let Some(v) = weekly {
-            k.weekly_weeks = v;
-        }
-        if let Some(v) = monthly {
-            k.monthly_months = v;
-        }
-        p.keep = Some(k);
+        ctx.projects.save(&ctx.stick.root)?;
     }
-    let k = p
-        .keep
-        .clone()
-        .unwrap_or_else(|| ctx.cfg.defaults.keep.clone());
-    ctx.projects.save(&ctx.stick.root)?;
+    let p = ctx.projects.get(&project)?;
+    let (k, origin) = match &p.keep {
+        Some(k) => (k.clone(), "set for this project".to_string()),
+        None => (
+            ctx.cfg.defaults.keep.clone(),
+            format!(
+                "default from {}",
+                ctx.stick.root.join("config.toml").display()
+            ),
+        ),
+    };
+    println!("`{project}` — `borgport cleanup` keeps, per PC ({origin}):");
     println!(
-        "`{project}` keeps: everything {}d · daily {}d · weekly {}w · monthly {}mo{}",
-        k.all_days,
-        k.daily_days,
-        k.weekly_weeks,
-        k.monthly_months,
-        if reset { " (global default)" } else { "" }
+        "  every version of the last {} days       --all-days",
+        k.all_days
     );
+    println!(
+        "  then one per day for {} days            --daily-days",
+        k.daily_days
+    );
+    println!(
+        "  then one per week for {} weeks          --weekly-weeks",
+        k.weekly_weeks
+    );
+    println!(
+        "  then one per month for {} months        --monthly-months",
+        k.monthly_months
+    );
+    println!(
+        "  safety versions: {} days, newest {} always  --safety-days / --safety-min",
+        k.safety_days, k.safety_min
+    );
+    println!("  always: each PC's newest version and every PC's current version");
+    if !changing {
+        println!("change: borgport project keep {project} --monthly-months 60   (back to default: --reset)");
+    }
     Ok(())
 }
 

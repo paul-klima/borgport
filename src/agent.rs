@@ -40,15 +40,25 @@ pub fn socket_path(set_id: &str) -> Result<PathBuf> {
 }
 
 fn request(set_id: &str, req: &Request) -> Option<Response> {
+    request_pid(set_id, req).map(|(r, _)| r)
+}
+
+/// Like `request`, also returning the agent's pid (from the socket's peer
+/// credentials).
+fn request_pid(set_id: &str, req: &Request) -> Option<(Response, i32)> {
     let sock = socket_path(set_id).ok()?;
     let mut s = UnixStream::connect(&sock).ok()?;
+    let pid = rustix::net::sockopt::socket_peercred(&s)
+        .ok()
+        .map(|c| c.pid.as_raw_nonzero().get())
+        .unwrap_or(0);
     s.set_read_timeout(Some(Duration::from_secs(5))).ok();
     let mut line = serde_json::to_string(req).ok()?;
     line.push('\n');
     s.write_all(line.as_bytes()).ok()?;
     let mut resp = String::new();
     BufReader::new(s).read_line(&mut resp).ok()?;
-    serde_json::from_str(&resp).ok()
+    Some((serde_json::from_str(&resp).ok()?, pid))
 }
 
 /// The cached vault (TOML), refreshing the idle timer. `None` = locked.
@@ -73,8 +83,20 @@ pub fn status(set_id: &str) -> Option<(u64, u64)> {
         .map(|r| (r.idle_left, r.max_left))
 }
 
+/// End the session. Waits (up to 5 s) until the agent process is gone —
+/// its binary lives on the stick, so the stick can't be unmounted before.
 pub fn stop(set_id: &str) -> bool {
-    request(set_id, &Request::Stop).is_some_and(|r| r.ok)
+    let Some((resp, pid)) = request_pid(set_id, &Request::Stop) else {
+        return false;
+    };
+    if pid > 0 {
+        let proc = PathBuf::from(format!("/proc/{pid}"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while proc.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    resp.ok
 }
 
 /// Start an agent holding `vault_toml` (replacing a running one).

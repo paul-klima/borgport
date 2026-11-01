@@ -6,6 +6,17 @@ use crate::stick::{self, Ctx};
 
 pub fn unlock() -> Result<()> {
     let ctx = Ctx::open()?;
+    // Already unlocked: touching the session resets the idle timer.
+    if crate::agent::get(&ctx.stick.info.set_id).is_some() {
+        if let Some((idle, max)) = crate::agent::status(&ctx.stick.info.set_id) {
+            println!(
+                "already unlocked — idle timer reset ({} idle, {} at the latest); `borgport lock` locks now",
+                mins(idle),
+                mins(max)
+            );
+            return Ok(());
+        }
+    }
     let (vault, _) = ctx.vault_fresh()?;
     ctx.start_session(&vault)?;
     let (idle, max) = stick::session_limits(&ctx.cfg);
@@ -18,8 +29,8 @@ pub fn unlock() -> Result<()> {
 }
 
 fn mins(s: u64) -> String {
-    if s >= 120 && s.is_multiple_of(60) {
-        format!("{} min", s / 60)
+    if s >= 120 {
+        format!("{} min", s.div_ceil(60))
     } else {
         format!("{s} s")
     }

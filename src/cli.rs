@@ -78,6 +78,7 @@ pub enum Command {
     /// Save a project as a new version (the project you're in, if not named).
     #[command(visible_alias = "push", alias = "backup")]
     Save {
+        /// Projects (default: the project of the current folder).
         #[arg(add = ArgValueCandidates::new(project_candidates))]
         projects: Vec<String>,
         /// Save every active project that has a folder on this PC.
@@ -100,6 +101,7 @@ pub enum Command {
     /// Bring a version onto this PC (default: the latest, into the project folder).
     #[command(visible_alias = "pull", alias = "restore")]
     Get {
+        /// Project (default: the project of the current folder).
         #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: Option<String>,
         /// Version: #12, latest (default), or a PC name.
@@ -130,14 +132,29 @@ pub enum Command {
         dry_run: bool,
     },
 
-    /// Go back to the state before the last `get` (or `undo`).
+    /// Take back the last `get` on this PC (run it again to redo the get).
+    #[command(long_about = "\
+Take back the last `get` on this PC: the folder goes back exactly to how it
+was before that get — including local changes the get replaced (they were
+kept in a safety version).
+
+`undo` is a toggle: running it a second time redoes the get. Only the most
+recent get can be undone, and only on the PC where it ran.
+
+Not what you want?
+  throw away local edits since the last save/get:  borgport get --overwrite
+    (a safety version keeps them, so that can be undone too)
+  go back to an older version:                     borgport get <#N>
+  see what changed first:                          borgport diff")]
     Undo {
+        /// Project (default: the project of the current folder).
         #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: Option<String>,
     },
 
     /// List versions: number, age, PC, changes, note — and which one is here.
     Log {
+        /// Project (default: the project of the current folder).
         #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: Option<String>,
         /// Only versions from this PC.
@@ -150,13 +167,23 @@ pub enum Command {
         json: JsonFlag,
     },
 
-    /// Compare: this folder vs latest (default), or two versions (`here` = this folder).
+    /// What changed: in this folder since the latest version (default), or between two versions.
+    #[command(long_about = "\
+Show what changed — like `git diff`:
+
+  borgport diff            latest version → this folder   (+ = new here, - = deleted here)
+  borgport diff #3         #3 → this folder
+  borgport diff #3 #5      #3 → #5
+  borgport diff here #5    this folder → #5               (what `get #5` would do)
+
+Versions: #N, N, latest, a PC name, or `here` (this folder).")]
     Diff {
+        /// Project (default: the project of the current folder).
         #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: Option<String>,
-        /// From (default: here).
+        /// Old side (default: latest).
         from: Option<String>,
-        /// To (default: latest).
+        /// New side (default: here = this folder).
         to: Option<String>,
         /// Only these files/folders.
         #[arg(last = true)]
@@ -169,11 +196,26 @@ pub enum Command {
         all: bool,
     },
 
-    /// Look inside a version (FUSE mount, or a temporary read-only copy).
+    /// Look inside a version, or all of them (`--all`), with your own tools.
+    #[command(long_about = "\
+Look inside a version with your own tools (file manager, editor, meld, …).
+
+With FUSE (borg built with llfuse/pyfuse3, see `borgport doctor`) the version
+is mounted read-only; otherwise it is copied to RAM (or the stick) and the
+copy is deleted afterwards. Nothing ever lands on this PC's disk.
+
+  borgport browse          the latest version
+  borgport browse #3       version #3
+  borgport browse --all    every version side by side (#1-pc, #2-pc, …)")]
     Browse {
+        /// Project (default: the project of the current folder).
         #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: Option<String>,
+        /// Version: #12, latest (default), or a PC name.
         version: Option<String>,
+        /// Every version, each in its own folder.
+        #[arg(long, conflicts_with = "version")]
+        all: bool,
     },
 
     /// Manage projects.
@@ -186,6 +228,7 @@ pub enum Command {
 
     /// Free space: delete old versions per the retention policy, then compact.
     Cleanup {
+        /// Project (default: the project of the current folder).
         #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: Option<String>,
         /// Only show what would be deleted.
@@ -195,6 +238,7 @@ pub enum Command {
 
     /// Delete one version (e.g. one that contains a secret by mistake).
     Drop {
+        /// Project name.
         #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: String,
         version: String,
@@ -208,6 +252,7 @@ pub enum Command {
 
     /// Verify the repositories (`--full` reads all data — slow).
     Check {
+        /// Project (default: the project of the current folder).
         #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: Option<String>,
         #[arg(long)]
@@ -247,7 +292,7 @@ pub enum Command {
 
     /// Print a shell completion script.
     Completion { shell: Shell },
-    /// Print the man page (roff).
+    /// Show the manual (prints roff when not on a terminal).
     Man,
 
     #[command(hide = true, name = "__agent")]
@@ -270,48 +315,77 @@ pub enum ProjectCmd {
     List,
     /// The project folder moved on this PC.
     Move {
+        /// Project name.
         #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: String,
         new_path: String,
     },
     /// Rename a project.
     Rename {
+        /// Project name.
         #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: String,
         new_name: String,
     },
     /// Hide a project from the overview and `save --all` (data is kept).
     Archive {
+        /// Project name.
         #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: String,
     },
     /// Bring an archived project back.
     Unarchive {
+        /// Project name.
         #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: String,
     },
     /// Delete a project and ALL its versions from the stick (folders on PCs stay).
     Delete {
+        /// Project name.
         #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: String,
     },
-    /// Show or change what is never saved.
+    /// Show or change what is never saved for a project.
+    #[command(long_about = "\
+Show or change what is never saved for one project.
+
+The defaults for all projects are `[defaults] exclude` in config.toml on the
+stick (`borgport project exclude list` shows its path). Per project you can
+add patterns, or opt out of a default with `rm`.")]
     Exclude {
         #[command(subcommand)]
         cmd: ExcludeCmd,
     },
-    /// Set this project's retention (unset fields keep the global default).
+    /// Show (no options) or change how long `cleanup` keeps old versions.
+    #[command(long_about = "\
+Show or change how long `borgport cleanup` keeps old versions of a project.
+
+Without options it shows the current rules and where they come from. The
+default for all projects is `[defaults.keep]` in config.toml on the stick.
+Rules apply per PC; each PC's newest version, every PC's current version and
+the newest safety versions are always kept.")]
     Keep {
+        /// Project (default: the project of the current folder).
         #[arg(add = ArgValueCandidates::new(project_candidates))]
-        project: String,
-        #[arg(long)]
+        project: Option<String>,
+        /// Keep every version of the last N days.
+        #[arg(long, value_name = "N")]
         all_days: Option<u32>,
-        #[arg(long)]
+        /// Then one per day for N days.
+        #[arg(long, value_name = "N")]
         daily_days: Option<u32>,
-        #[arg(long)]
+        /// Then one per week for N weeks.
+        #[arg(long, value_name = "N")]
         weekly_weeks: Option<u32>,
-        #[arg(long)]
+        /// Then one per month for N months.
+        #[arg(long, value_name = "N")]
         monthly_months: Option<u32>,
+        /// Safety versions expire after N days …
+        #[arg(long, value_name = "N")]
+        safety_days: Option<u32>,
+        /// … but the newest N are always kept.
+        #[arg(long, value_name = "N")]
+        safety_min: Option<u32>,
         /// Go back to the global default.
         #[arg(long)]
         reset: bool,
@@ -320,19 +394,22 @@ pub enum ProjectCmd {
 
 #[derive(Subcommand)]
 pub enum ExcludeCmd {
-    /// Show the effective exclude patterns.
+    /// Show the patterns in effect (project + defaults).
     List {
+        /// Project (default: the project of the current folder).
         #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: Option<String>,
     },
-    /// Never save paths matching PATTERN (glob, e.g. `**/dist` or `secrets.env`).
+    /// Never save paths matching PATTERN in this project (glob, e.g. `**/dist` or `secrets.env`).
     Add {
+        /// Project name.
         #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: String,
         pattern: String,
     },
     /// Remove a pattern (for a default pattern: opt this project out of it).
     Rm {
+        /// Project name.
         #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: String,
         pattern: String,

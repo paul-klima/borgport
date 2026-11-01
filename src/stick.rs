@@ -361,6 +361,35 @@ impl Ctx {
 
     /// Project named on the command line, or the one whose folder contains
     /// the current directory.
+    /// Like `resolve_project`, for commands with version arguments after the
+    /// project: `borgport diff #3` inside a project folder means version #3
+    /// of this folder's project, so the arguments shift one place right.
+    pub fn resolve_project_versions(
+        &self,
+        name: Option<String>,
+        versions: &mut [&mut Option<String>],
+    ) -> Result<String> {
+        if let Some(n) = &name {
+            let looks_like_version = !self.projects.projects.contains_key(n)
+                && (n.starts_with('#')
+                    || n.parse::<u32>().is_ok()
+                    || n == "latest"
+                    || n == "here"
+                    || self.machines.by_label(n).is_some());
+            if looks_like_version {
+                if versions.last().is_some_and(|v| v.is_some()) {
+                    bail!("`{n}` is not a project — too many arguments (see --help)");
+                }
+                let mut carry = name;
+                for v in versions.iter_mut() {
+                    carry = std::mem::replace(*v, carry);
+                }
+                return self.resolve_project(None);
+            }
+        }
+        self.resolve_project(name)
+    }
+
     pub fn resolve_project(&self, name: Option<String>) -> Result<String> {
         if let Some(n) = name {
             self.projects.get(&n)?;
@@ -409,6 +438,16 @@ impl Ctx {
         let v = Vault::open(&self.stick.vault_path(), &pw)?;
         self.start_session(&v)?;
         Ok(v)
+    }
+
+    /// The vault if it can be had without asking (running session or
+    /// `$BORGPORT_MASTER`).
+    pub fn vault_if_unlocked(&self) -> Option<Vault> {
+        if let Some(t) = crate::agent::get(&self.stick.info.set_id) {
+            return Vault::from_toml(&t).ok();
+        }
+        let pw = master_from_env().ok()??;
+        Vault::open(&self.stick.vault_path(), &pw).ok()
     }
 
     /// Vault opened with a freshly entered master password (for changes to

@@ -168,6 +168,29 @@ fn run_live(
     }
 }
 
+/// Whether this borg can `mount` (it needs llfuse/pyfuse3 built in, and
+/// /dev/fuse). borg checks FUSE support before touching the repository, so
+/// a dummy call tells without a password.
+pub fn fuse_supported() -> bool {
+    if !Path::new("/dev/fuse").exists() {
+        return false;
+    }
+    let Ok(out) = Command::new("borg")
+        .args([
+            "mount",
+            "/nonexistent-borgport-probe",
+            "/nonexistent-borgport-probe",
+        ])
+        .env("BORG_EXIT_CODES", "legacy")
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&out.stderr);
+    !text.contains("no FUSE support") && !text.contains("not available")
+}
+
 /// Create a new keyfile-mode repo; returns the keyfile contents for the vault.
 pub fn init_repo(stick: &Path, repo: &Path, passphrase: &str, cfg: &Config) -> Result<String> {
     if repo.exists() {
@@ -357,6 +380,20 @@ impl Borg {
             &self.env,
             None,
             &["mount".into(), self.spec(archive), at.display().to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Mount the whole repository (every archive as a folder).
+    pub fn mount_all(&self, at: &Path) -> Result<()> {
+        run(
+            &self.env,
+            None,
+            &[
+                "mount".into(),
+                self.repo.display().to_string(),
+                at.display().to_string(),
+            ],
         )?;
         Ok(())
     }

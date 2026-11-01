@@ -9,6 +9,7 @@ mod config;
 mod diff;
 mod fsutil;
 mod git;
+mod manpage;
 mod meta;
 mod output;
 mod plan;
@@ -16,6 +17,7 @@ mod retention;
 mod scan;
 mod signals;
 mod stick;
+mod style;
 mod tmp;
 mod util;
 mod vault;
@@ -34,13 +36,13 @@ fn main() -> ExitCode {
         Err(e) => {
             if let Some(x) = e.downcast_ref::<output::Exit>() {
                 if x.code == 3 || x.code == 2 {
-                    eprintln!("{}", x.msg);
+                    eprintln!("{}", style::err_yellow(&x.msg));
                 } else {
-                    eprintln!("error: {}", x.msg);
+                    eprintln!("{} {}", style::err_red("error:"), x.msg);
                 }
                 return ExitCode::from(x.code);
             }
-            eprintln!("error: {e:#}");
+            eprintln!("{} {e:#}", style::err_red("error:"));
             ExitCode::from(1)
         }
     }
@@ -105,7 +107,11 @@ fn run(command: Option<Command>) -> anyhow::Result<()> {
             content,
             all,
         } => cmd::inspect::diff(project, from, to, paths, content, all),
-        Command::Browse { project, version } => cmd::inspect::browse(project, version),
+        Command::Browse {
+            project,
+            version,
+            all,
+        } => cmd::inspect::browse(project, version, all),
         Command::Project(c) => cmd::project::project(c),
         Command::Machine(c) => cmd::project::machine(c),
         Command::Cleanup { project, dry_run } => cmd::maint::cleanup(project, dry_run),
@@ -129,9 +135,7 @@ fn run(command: Option<Command>) -> anyhow::Result<()> {
             clap_complete::generate(shell, &mut c, "borgport", &mut std::io::stdout());
             Ok(())
         }
-        Command::Man => clap_mangen::Man::new(Cli::command())
-            .render(&mut std::io::stdout())
-            .map_err(Into::into),
+        Command::Man => manpage::man(),
         Command::Agent {
             root,
             set_id,

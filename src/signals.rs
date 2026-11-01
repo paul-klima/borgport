@@ -12,6 +12,7 @@ use std::sync::Mutex;
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static CHILD: AtomicI32 = AtomicI32::new(0);
 static CLEANUP: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static MOUNTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// Install the watcher. Call once at startup.
 pub fn install() {
@@ -76,7 +77,40 @@ pub fn unregister_cleanup(path: &Path) {
     }
 }
 
+/// Register a FUSE mount point to unmount if the process is interrupted.
+pub fn register_mount(path: &Path) {
+    if let Ok(mut v) = MOUNTS.lock() {
+        v.push(path.to_path_buf());
+    }
+}
+
+pub fn unregister_mount(path: &Path) {
+    if let Ok(mut v) = MOUNTS.lock() {
+        v.retain(|p| p != path);
+    }
+}
+
 fn emergency_cleanup() {
+    let mounts = MOUNTS.lock().map(|v| v.clone()).unwrap_or_default();
+    for m in mounts {
+        let ok = std::process::Command::new("borg")
+            .arg("umount")
+            .arg(&m)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            for tool in ["fusermount3", "fusermount"] {
+                if std::process::Command::new(tool)
+                    .arg("-u")
+                    .arg(&m)
+                    .status()
+                    .is_ok_and(|s| s.success())
+                {
+                    break;
+                }
+            }
+        }
+    }
     let paths = CLEANUP.lock().map(|v| v.clone()).unwrap_or_default();
     for p in paths.iter().rev() {
         let _ = crate::fsutil::remove_entry(p);

@@ -163,8 +163,14 @@ pub fn eject() -> Result<()> {
     let ctx = Ctx::open()?;
     let root = ctx.stick.root.clone();
     // 1. Offer to save what changed here.
+    // Only when unlocked: the version info is encrypted, and asking for the
+    // password just to eject would be odd.
     if ctx.stick.info.role == Role::Primary {
-        if let Ok(vault) = ctx.vault() {
+        let vault = ctx.vault_if_unlocked();
+        if vault.is_none() {
+            println!("(locked — not checking for unsaved changes; run `borgport` before eject to see them)");
+        }
+        if let Some(vault) = vault {
             let mut todo = Vec::new();
             for n in ctx.projects.projects.keys() {
                 if ctx.path_here(n).is_none() {
@@ -259,7 +265,17 @@ pub fn eject() -> Result<()> {
     println!("locked and flushed — unmounting {mount} …");
     // Replace this process (whose binary lives on the stick) by a host shell,
     // otherwise the stick would be busy.
-    let script = format!("{} && echo 'safe to unplug the stick' || echo 'could not unmount — close programs using the stick and run eject again'", steps.join(" && "));
+    let busy = if util::which("fuser") {
+        format!(
+            "echo 'still in use by:'; fuser -vm '{}' 2>&1 | tail -n +2;",
+            mount.replace('\'', "")
+        )
+    } else if util::which("lsof") {
+        format!("echo 'still in use by:'; lsof +f -- '{}' 2>/dev/null | awk 'NR>1{{print \"  \" $1 \" (pid \" $2 \")\"}}' | sort -u;", mount.replace('\'', ""))
+    } else {
+        String::new()
+    };
+    let script = eject_script(&steps, &busy);
     use std::os::unix::process::CommandExt;
     let err = Command::new("/bin/sh")
         .arg("-c")
@@ -311,4 +327,60 @@ fn is_crypt(dev: &str) -> bool {
                 == "crypt"
         })
         .unwrap_or(false)
+}
+
+/// Shell script run after borgport has exec'd away (its binary lives on the
+/// stick): unmount (retrying — udisks says "target is busy" for a moment
+/// after other processes exit), then lock and power off.
+fn eject_script(steps: &[String], busy: &str) -> String {
+    let unmount = &steps[0];
+    let rest: String = steps[1..].iter().map(|s| format!("{s} && ")).collect();
+    format!(
+        "i=0; until out=$({unmount} 2>&1); do i=$((i+1)); \
+         if [ $i -ge 4 ]; then echo \"$out\" >&2; {busy} \
+         echo 'could not unmount — close the programs above (shells/editors inside the stick, file managers) and run eject again'; exit 1; fi; \
+         sleep 1; done; echo \"$out\"; {rest}echo 'safe to unplug the stick'"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::eject_script;
+    use std::process::Command;
+
+    fn run(steps: &[&str]) -> (bool, String) {
+        let steps: Vec<String> = steps.iter().map(|s| s.to_string()).collect();
+        let o = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(eject_script(&steps, "echo BUSY-LIST;"))
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr),
+        )
+    }
+
+    #[test]
+    fn eject_retries_a_busy_unmount() {
+        let t = tempfile::tempdir().unwrap();
+        let n = t.path().join("n");
+        // fails twice ("busy"), then succeeds
+        let flaky = format!(
+            "sh -c 'c=$(cat {0} 2>/dev/null || echo 0); echo $((c+1)) > {0}; [ $c -ge 2 ] || {{ echo busy; exit 1; }}; echo Unmounted'",
+            n.display()
+        );
+        let (ok, out) = run(&[&flaky, "echo locked"]);
+        assert!(ok, "{out}");
+        assert!(
+            out.contains("Unmounted") && out.contains("locked") && out.contains("safe to unplug"),
+            "{out}"
+        );
+        let (ok, out) = run(&["sh -c 'echo target is busy; exit 1'", "echo never"]);
+        assert!(!ok);
+        assert!(
+            out.contains("target is busy") && out.contains("BUSY-LIST") && !out.contains("never"),
+            "{out}"
+        );
+    }
 }

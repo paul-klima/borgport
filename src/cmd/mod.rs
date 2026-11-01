@@ -52,6 +52,18 @@ impl State {
             State::NeverSaved => "never saved",
         }
     }
+    /// The label, coloured by urgency.
+    pub fn styled(self, text: &str) -> String {
+        use crate::style;
+        match self {
+            State::UpToDate => style::green(text),
+            State::ChangedHere | State::NewerOnStick | State::NeverSaved => style::yellow(text),
+            State::Diverged | State::FolderMissing | State::Incomplete | State::Unknown => {
+                style::red(text)
+            }
+            State::NotHere => style::dim(text),
+        }
+    }
     pub fn key(self) -> &'static str {
         match self {
             State::UpToDate => "up_to_date",

@@ -61,9 +61,9 @@ Just type **`borgport`** for this overview, on any PC.
    /media/$USER/BORGSTICK/borgport/borgport project add
    borgport save -m "first"
    ```
-   Optional: `source /media/$USER/BORGSTICK/borgport/activate.sh` puts
-   `borgport` on PATH with tab completion. You can also always run the binary
-   on the stick directly.
+   Optional: `source /media/$USER/BORGSTICK/borgport/activate.sh` (see
+   [Shell integration](#shell-integration)). You can also always run the
+   binary on the stick directly.
 
 ## Daily use
 
@@ -72,7 +72,8 @@ borgport                     # overview: what's changed, what's newer, what to d
 borgport save -m "auth done" # inside a project folder (or: borgport save webapp / --all)
 borgport get                 # bring this folder up to the latest version
 borgport log                 # versions: number, age, PC, +added ~changed -removed, note
-borgport diff                # this folder vs latest   (diff #3 #5, diff here #2, --content)
+borgport diff                # latest → this folder, like git diff: + new here, - deleted here
+                             #   (diff #3 = #3 → here · diff #3 #5 · diff here #5 = what get #5 does)
 borgport eject               # offers to save leftovers, locks, unmounts, "safe to unplug"
 ```
 
@@ -99,7 +100,10 @@ Choose:
 - `--save-first` *parks* your changes as their own version (shown as `(parked)`
   in `log`; other PCs are never offered it as "latest"), then gets.
 - Whenever content that's in no version would be replaced, a **safety version**
-  is saved first. `borgport undo` brings back the state before the last get.
+  is saved first. `borgport undo` brings back the state before the last get;
+  running `undo` again redoes the get (it's a toggle). `undo` only takes back a
+  *get* — to throw away edits since the last save, use `get --overwrite`
+  (which can itself be undone).
 - Files that were deleted on the other PC are deleted here too. Files that
   exist only here are **listed, never deleted silently**: you're asked (or
   pass `--delete-extra`).
@@ -125,12 +129,12 @@ travel too. borgport understands git just enough to be safe:
 | `borgport` / `status [project] [--verify] [--json]` | overview, or one project in detail |
 | `save [projects…\|--all] [-m msg] [--dry-run] [--force]` | save a version |
 | `get [project] [version] [-- paths…] [--path DIR] [--to DIR] [--save-first\|--overwrite] [--delete-extra] [--resume] [--dry-run]` | bring a version here (or only some files) |
-| `undo [project]` | back to before the last get |
+| `undo [project]` | take back the last get (again = redo) |
 | `log [project] [--machine PC] [-n N] [--json]` | version history |
 | `diff [project] [from] [to] [-- paths…] [--content] [--all]` | compare (`here` = this folder) |
-| `browse [project] [version]` | look inside a version (FUSE, or a temporary copy) |
+| `browse [project] [version] [--all]` | look inside one or all versions with your own tools (FUSE, or a temporary copy) |
 | `project add\|list\|move\|rename\|archive\|unarchive\|delete` | manage projects |
-| `project exclude list\|add\|rm`, `project keep` | what's never saved; retention |
+| `project exclude list\|add\|rm`, `project keep [project] [--…]` | what's never saved; retention (no options = show) |
 | `machine list\|rename\|forget` | known PCs |
 | `cleanup [project] [--dry-run]` · `drop <project> <version>` | free space |
 | `space [--json]` · `check [--full]` · `validate [--repair]` · `doctor` | health |
@@ -138,7 +142,37 @@ travel too. borgport understands git just enough to be safe:
 | `stick clone <dir>` · `stick promote` | second copy / disaster recovery |
 | `setup [dir]` · `completion <shell>` · `man` | setup & tooling |
 
-`backup`/`push` = `save`, and `restore`/`pull` = `get`.
+`backup`/`push` = `save`, and `restore`/`pull` = `get`. Inside a project folder
+the project can be left out everywhere: `borgport get #3`, `borgport browse #3`.
+
+## Shell integration
+
+`source <stick>/borgport/activate.sh` (bash or zsh) does three things for the
+current shell:
+
+- puts `borgport` and `bp` on PATH,
+- enables **tab completion** for both (commands, options, project and PC names),
+- shows the stick in your **prompt**: `bp unlocked` (green) · `bp locked`
+  (yellow) · `bp: stick gone` (red). The check is a file test, so it costs
+  nothing per prompt.
+
+| your prompt | what happens |
+|---|---|
+| powerlevel10k | a `borgport` segment is added to the left prompt (or put `borgport` into `POWERLEVEL9K_*_PROMPT_ELEMENTS` yourself) |
+| plain bash/zsh, oh-my-zsh themes | a prefix in front of your prompt, like a Python venv |
+| own placement | `BORGPORT_PROMPT=manual`, then `$(borgport_prompt_info)` in `PROMPT`/`PS1` |
+| starship | `BORGPORT_PROMPT=manual` + a `[custom.borgport]` module (snippet in `activate.sh`) |
+| nothing | `BORGPORT_PROMPT=0` |
+
+Texts: `BORGPORT_PROMPT_UNLOCKED`, `…_LOCKED`, `…_GONE`. `borgport_deactivate`
+undoes everything. `borgport man` opens the full manual.
+
+**Terminals.** borgport only uses basic ANSI colours and `\r` progress lines,
+which work in every terminal (kitty, ghostty, GNOME Terminal, Konsole, xterm,
+tmux, the Linux console) and don't depend on terminfo — so a missing
+`xterm-kitty`/`xterm-ghostty` entry over SSH doesn't matter. Colours are off
+when the output isn't a terminal, with `NO_COLOR=1` or `TERM=dumb`;
+`FORCE_COLOR=1` forces them. `borgport doctor` shows what it detected.
 
 ## Security
 
@@ -174,7 +208,9 @@ version is cheap. `borgport cleanup` thins out old versions, **per PC**:
 
 It never deletes a PC's newest version, any PC's current version, or the
 newest safety versions. It always shows a preview first (`--dry-run` stops
-there). Per project: `borgport project keep webapp --monthly-months 60`.
+there). `borgport project keep webapp` shows the rules in effect and where they
+come from; per project: `borgport project keep webapp --monthly-months 60`
+(`--reset` = back to the default in `config.toml`).
 
 ## When the stick is lost or broken
 
@@ -200,7 +236,10 @@ days without a copy.
 
 `config.toml` on the stick is commented. Every key is checked, so a typo is an
 error, never silently ignored. `borgport validate` re-checks everything.
-Projects, PCs and excludes are managed with commands, not by editing files.
+Projects, PCs and per-project excludes are managed with commands, not by
+editing files. The defaults for *all* projects (excludes, retention) are in
+`config.toml` (`[defaults]`); `borgport project exclude list` shows which
+pattern comes from where.
 
 ### Environment
 
@@ -209,6 +248,8 @@ Projects, PCs and excludes are managed with commands, not by editing files.
 | `BORGPORT_MASTER` | master password for scripts/cron (no prompt; also satisfies the destructive-action password) |
 | `BORGPORT_NEW_MASTER` | new password for `passwd` in scripts |
 | `BORGPORT_ROOT` | use this stick folder instead of auto-detection |
+| `NO_COLOR` / `FORCE_COLOR` | colours off / on even when piped |
+| `BORGPORT_PROMPT` | `0` or `manual`: how `activate.sh` touches your prompt |
 
 ### Exit status
 

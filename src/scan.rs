@@ -157,7 +157,9 @@ pub fn scan(root: &Path, excludes: &Excludes, cache: Option<&Index>, verify: boo
         bail!("{} is not a directory", root.display());
     }
     let cache = if verify { None } else { cache };
-    walk(root, Vec::new(), excludes, cache, &mut s)?;
+    let mut progress = crate::style::Progress::new("reading the folder");
+    walk(root, Vec::new(), excludes, cache, &mut s, &mut progress)?;
+    progress.done();
     s.index.git = crate::git::collect_refs(root, &s.index);
     Ok(s)
 }
@@ -168,6 +170,7 @@ fn walk(
     ex: &Excludes,
     cache: Option<&Index>,
     s: &mut Scan,
+    progress: &mut crate::style::Progress,
 ) -> Result<()> {
     crate::signals::check()?;
     let dir = if rel.is_empty() {
@@ -247,8 +250,9 @@ fn walk(
         }
         let is_dir = e.kind == Kind::Dir;
         s.index.entries.insert(child.clone(), e);
+        progress.tick(s.index.entries.len() as u64, "files");
         if is_dir {
-            walk(root, child, ex, cache, s)?;
+            walk(root, child, ex, cache, s, progress)?;
         }
     }
     Ok(())

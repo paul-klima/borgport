@@ -26,16 +26,16 @@ borgport\-get(1)
 Bring a version onto this PC (default: the latest, into the project folder)
 .TP
 borgport\-undo(1)
-Go back to the state before the last `get` (or `undo`)
+Take back the last `get` on this PC (run it again to redo the get)
 .TP
 borgport\-log(1)
 List versions: number, age, PC, changes, note — and which one is here
 .TP
 borgport\-diff(1)
-Compare: this folder vs latest (default), or two versions (`here` = this folder)
+What changed: in this folder since the latest version (default), or between two versions
 .TP
 borgport\-browse(1)
-Look inside a version (FUSE mount, or a temporary read\-only copy)
+Look inside a version, or all of them (`\-\-all`), with your own tools
 .TP
 borgport\-project(1)
 Manage projects
@@ -83,7 +83,7 @@ borgport\-completion(1)
 Print a shell completion script
 .TP
 borgport\-man(1)
-Print the man page (roff)
+Show the manual (prints roff when not on a terminal)
 .TP
 borgport\-help(1)
 Print this message or the help of the given subcommand(s)
@@ -100,3 +100,464 @@ Versions: #12 (number), 12, latest, or a PC name (= that PC\*(Aqs latest).
 Run `borgport <command> \-\-help` for details.
 .SH VERSION
 v0.4.0
+.SH COMMANDS IN DETAIL
+.SS "borgport status"
+.B borgport status [OPTIONS] [PROJECT]
+.br
+Overview of every project on this PC (same as running without a command)
+.TP
+\fIPROJECT\fR
+Show details for one project
+.TP
+\fB\-\-verify\fR
+Re\-read every file instead of trusting size/mtime (slower)
+.TP
+\fB\-\-json\fR
+Machine\-readable output
+.SS "borgport save"
+.B borgport save [OPTIONS] [PROJECTS]...
+.br
+Save a project as a new version (the project you're in, if not named)
+.TP
+\fIPROJECTS\fR
+Projects (default: the project of the current folder)
+.TP
+\fB\-\-all\fR
+Save every active project that has a folder on this PC
+.TP
+\fB\-m\fR, \fB\-\-message\fR \fIMESSAGE\fR
+A short note, like a commit message
+.TP
+\fB\-\-force\fR
+Save even if the folder shrank a lot or nothing changed
+.TP
+\fB\-\-dry\-run\fR
+Show what would be saved, change nothing
+.TP
+\fB\-v\fR, \fB\-\-verbose\fR
+List every file as borg stores it
+.IP
+alias: push
+.SS "borgport get"
+.B borgport get [OPTIONS] [PROJECT] [VERSION] [\-\- <PATHS>...]
+.br
+Bring a version onto this PC (default: the latest, into the project folder)
+.TP
+\fIPROJECT\fR
+Project (default: the project of the current folder)
+.TP
+\fIVERSION\fR
+Version: #12, latest (default), or a PC name
+.TP
+\fIPATHS\fR
+Only these files/folders (relative to the project folder)
+.TP
+\fB\-\-to\fR \fIDIR\fR
+Put the version into another folder instead (side by side, nothing remembered)
+.TP
+\fB\-\-path\fR \fIDIR\fR
+Set (and remember) this PC's folder for the project
+.TP
+\fB\-\-save\-first\fR
+Save your local changes as a version first, then get
+.TP
+\fB\-\-overwrite\fR
+Replace local changes (a safety version is saved first; `undo` brings them back)
+.TP
+\fB\-\-delete\-extra\fR
+Delete local files that aren't in any version, without asking
+.TP
+\fB\-\-resume\fR
+Finish an interrupted get
+.TP
+\fB\-\-dry\-run\fR
+Show what would happen, change nothing
+.IP
+alias: pull
+.SS "borgport undo"
+.B borgport undo [PROJECT]
+.br
+Take back the last `get` on this PC: the folder goes back exactly to how it
+was before that get — including local changes the get replaced (they were
+kept in a safety version).
+.PP
+`undo` is a toggle: running it a second time redoes the get. Only the most
+recent get can be undone, and only on the PC where it ran.
+.PP
+Not what you want?
+.PP
+.RS 2
+.nf
+  throw away local edits since the last save/get:  borgport get \-\-overwrite
+    (a safety version keeps them, so that can be undone too)
+  go back to an older version:                     borgport get <#N>
+  see what changed first:                          borgport diff
+.fi
+.RE
+.TP
+\fIPROJECT\fR
+Project (default: the project of the current folder)
+.SS "borgport log"
+.B borgport log [OPTIONS] [PROJECT]
+.br
+List versions: number, age, PC, changes, note — and which one is here
+.TP
+\fIPROJECT\fR
+Project (default: the project of the current folder)
+.TP
+\fB\-\-machine\fR \fIMACHINE\fR
+Only versions from this PC
+.TP
+\fB\-n\fR, \fB\-\-limit\fR \fILIMIT\fR
+Show at most N versions (default 20, 0 = all)
+.TP
+\fB\-\-json\fR
+Machine\-readable output
+.SS "borgport diff"
+.B borgport diff [OPTIONS] [PROJECT] [FROM] [TO] [\-\- <PATHS>...]
+.br
+Show what changed — like `git diff`:
+.PP
+.PP
+.RS 2
+.nf
+  borgport diff            latest version → this folder   (+ = new here, \- = deleted here)
+  borgport diff #3         #3 → this folder
+  borgport diff #3 #5      #3 → #5
+  borgport diff here #5    this folder → #5               (what `get #5` would do)
+.fi
+.RE
+.PP
+Versions: #N, N, latest, a PC name, or `here` (this folder).
+.TP
+\fIPROJECT\fR
+Project (default: the project of the current folder)
+.TP
+\fIFROM\fR
+Old side (default: latest)
+.TP
+\fITO\fR
+New side (default: here = this folder)
+.TP
+\fIPATHS\fR
+Only these files/folders
+.TP
+\fB\-c\fR, \fB\-\-content\fR
+Show file contents side by side (delta / git / meld)
+.TP
+\fB\-\-all\fR
+Also list git\-internal files and unchanged\-content metadata changes
+.SS "borgport browse"
+.B borgport browse [OPTIONS] [PROJECT] [VERSION]
+.br
+Look inside a version with your own tools (file manager, editor, meld, …).
+.PP
+With FUSE (borg built with llfuse/pyfuse3, see `borgport doctor`) the version
+is mounted read\-only; otherwise it is copied to RAM (or the stick) and the
+copy is deleted afterwards. Nothing ever lands on this PC's disk.
+.PP
+.PP
+.RS 2
+.nf
+  borgport browse          the latest version
+  borgport browse #3       version #3
+  borgport browse \-\-all    every version side by side (#1\-pc, #2\-pc, …)
+.fi
+.RE
+.TP
+\fIPROJECT\fR
+Project (default: the project of the current folder)
+.TP
+\fIVERSION\fR
+Version: #12, latest (default), or a PC name
+.TP
+\fB\-\-all\fR
+Every version, each in its own folder
+.SS "borgport project"
+.B borgport project <COMMAND>
+.br
+Manage projects
+.SS "borgport project add"
+.B borgport project add [NAME] [PATH]
+.br
+Add a project (default: the current folder, named after it)
+.TP
+\fINAME\fR
+.TP
+\fIPATH\fR
+.SS "borgport project list"
+.B borgport project list
+.br
+List projects with their folder on this PC
+.SS "borgport project move"
+.B borgport project move <PROJECT> <NEW_PATH>
+.br
+The project folder moved on this PC
+.TP
+\fIPROJECT\fR
+Project name
+.TP
+\fINEW_PATH\fR
+.SS "borgport project rename"
+.B borgport project rename <PROJECT> <NEW_NAME>
+.br
+Rename a project
+.TP
+\fIPROJECT\fR
+Project name
+.TP
+\fINEW_NAME\fR
+.SS "borgport project archive"
+.B borgport project archive <PROJECT>
+.br
+Hide a project from the overview and `save \-\-all` (data is kept)
+.TP
+\fIPROJECT\fR
+Project name
+.SS "borgport project unarchive"
+.B borgport project unarchive <PROJECT>
+.br
+Bring an archived project back
+.TP
+\fIPROJECT\fR
+Project name
+.SS "borgport project delete"
+.B borgport project delete <PROJECT>
+.br
+Delete a project and ALL its versions from the stick (folders on PCs stay)
+.TP
+\fIPROJECT\fR
+Project name
+.SS "borgport project exclude"
+.B borgport project exclude <COMMAND>
+.br
+Show or change what is never saved for one project.
+.PP
+The defaults for all projects are `[defaults] exclude` in config.toml on the
+stick (`borgport project exclude list` shows its path). Per project you can
+add patterns, or opt out of a default with `rm`.
+.SS "borgport project exclude list"
+.B borgport project exclude list [PROJECT]
+.br
+Show the patterns in effect (project + defaults)
+.TP
+\fIPROJECT\fR
+Project (default: the project of the current folder)
+.SS "borgport project exclude add"
+.B borgport project exclude add <PROJECT> <PATTERN>
+.br
+Never save paths matching PATTERN in this project (glob, e.g. `**/dist` or `secrets.env`)
+.TP
+\fIPROJECT\fR
+Project name
+.TP
+\fIPATTERN\fR
+.SS "borgport project exclude rm"
+.B borgport project exclude rm <PROJECT> <PATTERN>
+.br
+Remove a pattern (for a default pattern: opt this project out of it)
+.TP
+\fIPROJECT\fR
+Project name
+.TP
+\fIPATTERN\fR
+.SS "borgport project keep"
+.B borgport project keep [OPTIONS] [PROJECT]
+.br
+Show or change how long `borgport cleanup` keeps old versions of a project.
+.PP
+Without options it shows the current rules and where they come from. The
+default for all projects is `[defaults.keep]` in config.toml on the stick.
+Rules apply per PC; each PC's newest version, every PC's current version and
+the newest safety versions are always kept.
+.TP
+\fIPROJECT\fR
+Project (default: the project of the current folder)
+.TP
+\fB\-\-all\-days\fR \fIN\fR
+Keep every version of the last N days
+.TP
+\fB\-\-daily\-days\fR \fIN\fR
+Then one per day for N days
+.TP
+\fB\-\-weekly\-weeks\fR \fIN\fR
+Then one per week for N weeks
+.TP
+\fB\-\-monthly\-months\fR \fIN\fR
+Then one per month for N months
+.TP
+\fB\-\-safety\-days\fR \fIN\fR
+Safety versions expire after N days …
+.TP
+\fB\-\-safety\-min\fR \fIN\fR
+… but the newest N are always kept
+.TP
+\fB\-\-reset\fR
+Go back to the global default
+.SS "borgport machine"
+.B borgport machine <COMMAND>
+.br
+Manage the PCs known to this stick
+.SS "borgport machine list"
+.B borgport machine list
+.br
+List known PCs
+.SS "borgport machine rename"
+.B borgport machine rename <OLD> <NEW>
+.br
+Rename a PC (default: this one)
+.TP
+\fIOLD\fR
+.TP
+\fINEW\fR
+.SS "borgport machine forget"
+.B borgport machine forget <LABEL>
+.br
+Forget a PC that you no longer use (its versions stay)
+.TP
+\fILABEL\fR
+.SS "borgport cleanup"
+.B borgport cleanup [OPTIONS] [PROJECT]
+.br
+Free space: delete old versions per the retention policy, then compact
+.TP
+\fIPROJECT\fR
+Project (default: the project of the current folder)
+.TP
+\fB\-\-dry\-run\fR
+Only show what would be deleted
+.SS "borgport drop"
+.B borgport drop <PROJECT> <VERSION>
+.br
+Delete one version (e.g. one that contains a secret by mistake)
+.TP
+\fIPROJECT\fR
+Project name
+.TP
+\fIVERSION\fR
+.SS "borgport space"
+.B borgport space [OPTIONS]
+.br
+Space used per project and free space on the stick
+.TP
+\fB\-\-json\fR
+Machine\-readable output
+.SS "borgport check"
+.B borgport check [OPTIONS] [PROJECT]
+.br
+Verify the repositories (`\-\-full` reads all data — slow)
+.TP
+\fIPROJECT\fR
+Project (default: the project of the current folder)
+.TP
+\fB\-\-full\fR
+.SS "borgport validate"
+.B borgport validate [OPTIONS]
+.br
+Check all configuration and meta data for consistency
+.TP
+\fB\-\-repair\fR
+Rebuild missing meta data from the repositories
+.SS "borgport doctor"
+.B borgport doctor
+.br
+Check this PC: tools, temp space, swap, permissions, clock
+.SS "borgport setup"
+.B borgport setup [OPTIONS] [DIR]
+.br
+Create a new stick in DIR (a mounted, LUKS\-encrypted stick; default: next to this binary)
+.TP
+\fIDIR\fR
+.TP
+\fB\-\-unencrypted\-ok\fR
+Allow a medium that is not LUKS\-encrypted
+.SS "borgport unlock"
+.B borgport unlock
+.br
+Unlock for this session (15 min idle / 2 h max by default)
+.SS "borgport lock"
+.B borgport lock
+.br
+Lock now (forget the cached keys)
+.SS "borgport passwd"
+.B borgport passwd
+.br
+Change the master password
+.SS "borgport eject"
+.B borgport eject
+.br
+Offer to save changed projects, lock, then unmount and close the stick
+.SS "borgport stick"
+.B borgport stick <COMMAND>
+.br
+Second copy of the stick (another stick or a folder on a PC/NAS)
+.SS "borgport stick clone"
+.B borgport stick clone <DIR>
+.br
+Create or update a read\-only copy in DIR (second stick or NAS folder)
+.TP
+\fIDIR\fR
+.SS "borgport stick promote"
+.B borgport stick promote
+.br
+Make this copy the primary stick (after the original was lost)
+.SS "borgport completion"
+.B borgport completion <SHELL>
+.br
+Print a shell completion script
+.TP
+\fISHELL\fR
+.SS "borgport man"
+.B borgport man
+.br
+Show the manual (prints roff when not on a terminal)
+.SH ENVIRONMENT
+.TP
+\fBBORGPORT_MASTER\fR
+Master password for scripts and cron (no prompt). Also satisfies the password asked by destructive commands.
+.TP
+\fBBORGPORT_NEW_MASTER\fR
+New password for \fBpasswd\fR in scripts.
+.TP
+\fBBORGPORT_ROOT\fR
+Use this stick folder instead of auto-detection (set by \fIactivate.sh\fR).
+.TP
+\fBNO_COLOR\fR, \fBFORCE_COLOR\fR
+Turn colours off, or on even when the output is not a terminal.
+.TP
+\fBBORGPORT_PROMPT\fR
+Set to 0 before sourcing \fIactivate.sh\fR to keep your shell prompt unchanged.
+.SH EXIT STATUS
+.TP
+\fB0\fR
+ok
+.TP
+\fB1\fR
+error
+.TP
+\fB2\fR
+finished with warnings (e.g. unreadable files were skipped)
+.TP
+\fB3\fR
+declined, or nothing done on purpose (e.g. \fBget\fR refused because of local changes)
+.TP
+\fB4\fR
+locked and no password available
+.TP
+\fB130\fR
+interrupted
+.SH FILES
+.TP
+\fI<stick>/borgport/config.toml\fR
+Settings, the default excludes and the default retention (commented; every key is checked).
+.TP
+\fI<stick>/borgport/projects.toml\fR, \fImachines.toml\fR
+Managed by \fBproject\fR and \fBmachine\fR commands.
+.TP
+\fI<stick>/borgport/vault.age\fR
+Repository keys, encrypted with the master password (a standard age file).
+.TP
+\fI<stick>/borgport/activate.sh\fR
+Optional: \fBsource\fR it for PATH, tab completion and the prompt indicator.
+.SH SEE ALSO
+\fBborg\fR(1), \fBage\fR(1)
