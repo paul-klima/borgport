@@ -16,13 +16,14 @@ DIST="dist/borgport"
 BORG_VER="1.4.4"
 AGE_VER="1.2.1"
 DELTA_VER="0.18.2"
+DIFFT_VER="0.72.0"
 
 rm -rf dist
 mkdir -p "$DIST/bin" "$DIST/docs" "$DIST/man"
 
 echo "==> building borgport ($TARGET)"
 cargo build --release --target "$TARGET"
-cp "target/$TARGET/release/borgport" "$DIST/borgport"
+cp "${CARGO_TARGET_DIR:-target}/$TARGET/release/borgport" "$DIST/borgport"
 ln -s borgport "$DIST/bp"
 
 echo "==> assembling bundle"
@@ -50,8 +51,8 @@ if [ "${BUNDLE_TOOLS:-1}" = "1" ]; then
         | tar xz -C "$tmp"
     cp "$tmp"/delta-*/delta "$DIST/bin/delta"
 
-    echo "==> fetching difftastic (latest)"
-    curl -fsSL "https://github.com/Wilfred/difftastic/releases/latest/download/difft-x86_64-unknown-linux-musl.tar.gz" \
+    echo "==> fetching difftastic $DIFFT_VER"
+    curl -fsSL "https://github.com/Wilfred/difftastic/releases/download/$DIFFT_VER/difft-$DIFFT_VER-x86_64-unknown-linux-musl.tar.gz" \
         | tar xz -C "$tmp"
     cp "$tmp/difft" "$DIST/bin/difft"
 
