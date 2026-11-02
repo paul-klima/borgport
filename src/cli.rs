@@ -1,6 +1,6 @@
 //! Command-line surface.
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueHint};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
 use clap_complete::Shell;
 
@@ -107,13 +107,13 @@ pub enum Command {
         /// Version: #12, latest (default), or a PC name.
         version: Option<String>,
         /// Only these files/folders (relative to the project folder).
-        #[arg(last = true)]
+        #[arg(last = true, value_hint = ValueHint::AnyPath)]
         paths: Vec<String>,
         /// Put the version into another folder instead (side by side, nothing remembered).
-        #[arg(long, value_name = "DIR", conflicts_with = "path")]
+        #[arg(long, value_name = "DIR", conflicts_with = "path", value_hint = ValueHint::DirPath)]
         to: Option<String>,
         /// Set (and remember) this PC's folder for the project.
-        #[arg(long, value_name = "DIR")]
+        #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
         path: Option<String>,
         /// Save your local changes as a version first, then get.
         #[arg(long, conflicts_with = "overwrite")]
@@ -186,7 +186,7 @@ Versions: #N, N, latest, a PC name, or `here` (this folder).")]
         /// New side (default: here = this folder).
         to: Option<String>,
         /// Only these files/folders.
-        #[arg(last = true)]
+        #[arg(last = true, value_hint = ValueHint::AnyPath)]
         paths: Vec<String>,
         /// Show file contents side by side (delta / git / meld).
         #[arg(short, long)]
@@ -271,6 +271,8 @@ copy is deleted afterwards. Nothing ever lands on this PC's disk.
 
     /// Create a new stick in DIR (a mounted, LUKS-encrypted stick; default: next to this binary).
     Setup {
+        /// Where to create the stick (default: next to this binary).
+        #[arg(value_hint = ValueHint::DirPath)]
         dir: Option<String>,
         /// Allow a medium that is not LUKS-encrypted.
         #[arg(long)]
@@ -308,7 +310,10 @@ copy is deleted afterwards. Nothing ever lands on this PC's disk.
 pub enum ProjectCmd {
     /// Add a project (default: the current folder, named after it).
     Add {
+        /// Project name (default: the folder's name).
         name: Option<String>,
+        /// The project folder on this PC (default: the current folder).
+        #[arg(value_hint = ValueHint::DirPath)]
         path: Option<String>,
     },
     /// List projects with their folder on this PC.
@@ -318,6 +323,8 @@ pub enum ProjectCmd {
         /// Project name.
         #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: String,
+        /// Where the folder is now.
+        #[arg(value_hint = ValueHint::DirPath)]
         new_path: String,
     },
     /// Rename a project.
@@ -436,7 +443,11 @@ pub enum MachineCmd {
 #[derive(Subcommand)]
 pub enum StickCmd {
     /// Create or update a read-only copy in DIR (second stick or NAS folder).
-    Clone { dir: String },
+    Clone {
+        /// Target: a mounted second stick or a folder (e.g. on a NAS).
+        #[arg(value_hint = ValueHint::DirPath)]
+        dir: String,
+    },
     /// Make this copy the primary stick (after the original was lost).
     Promote,
 }

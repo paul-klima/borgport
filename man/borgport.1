@@ -283,8 +283,10 @@ Manage projects
 Add a project (default: the current folder, named after it)
 .TP
 \fINAME\fR
+Project name (default: the folder's name)
 .TP
 \fIPATH\fR
+The project folder on this PC (default: the current folder)
 .SS "borgport project list"
 .B borgport project list
 .br
@@ -298,6 +300,7 @@ The project folder moved on this PC
 Project name
 .TP
 \fINEW_PATH\fR
+Where the folder is now
 .SS "borgport project rename"
 .B borgport project rename <PROJECT> <NEW_NAME>
 .br
@@ -468,6 +471,7 @@ Check this PC: tools, temp space, swap, permissions, clock
 Create a new stick in DIR (a mounted, LUKS\-encrypted stick; default: next to this binary)
 .TP
 \fIDIR\fR
+Where to create the stick (default: next to this binary)
 .TP
 \fB\-\-unencrypted\-ok\fR
 Allow a medium that is not LUKS\-encrypted
@@ -497,6 +501,7 @@ Second copy of the stick (another stick or a folder on a PC/NAS)
 Create or update a read\-only copy in DIR (second stick or NAS folder)
 .TP
 \fIDIR\fR
+Target: a mounted second stick or a folder (e.g. on a NAS)
 .SS "borgport stick promote"
 .B borgport stick promote
 .br
