@@ -169,13 +169,17 @@ _bp_off() {
 # Every prompt: notice a removed stick (eject / unplugged) or, in auto
 # mode, a newly plugged one. File tests only — no programs are started.
 _bp_tick() {
+    # The first prompt of a new shell stays silent: powerlevel10k's instant
+    # prompt counts it as start-up, and the prompt segment shows it anyway.
+    local quiet="${_bp_starting:-}"
+    _bp_starting=
     if [ -n "${BORGPORT_ROOT:-}" ] && [ ! -f "$BORGPORT_ROOT/stick.toml" ]; then
         _bp_off
-        echo "borgport: stick removed — bp is gone from this shell"
+        [ -n "$quiet" ] || echo "borgport: stick removed — bp is gone from this shell"
     fi
     if [ "$_bp_auto" = 1 ] && [ -z "${BORGPORT_ROOT:-}" ] && _bp_find; then
         _bp_on "$_bp_found" lazy
-        echo "borgport: stick found at $BORGPORT_ROOT — bp is ready"
+        [ -n "$quiet" ] || echo "borgport: stick found at $BORGPORT_ROOT — bp is ready"
     fi
 }
 
@@ -277,7 +281,7 @@ borgport_deactivate() {
         PS1="${PS1#"${_bp_prefix:-}"}"
     fi
     [ "$_bp_auto" = 1 ] && echo "borgport: off for this shell (new shells pick up the stick again; stop that: borgport shell uninstall)"
-    unset _bp_prefix _bp_state _bp_txt _bp_added_p10k _bp_found _bp_sid _bp_here _bp_auto _bp_known
+    unset _bp_prefix _bp_state _bp_txt _bp_added_p10k _bp_found _bp_sid _bp_here _bp_auto _bp_known _bp_starting
     unset -f _bp_read_sid _bp_is_known _bp_find _bp_on _bp_off _bp_tick _bp_text _bp_lazy_zsh \
         _bp_lazy_bash prompt_borgport _bp_zsh_prefix _bp_bash_prompt borgport_deactivate 2>/dev/null
     # keep $(borgport_prompt_info) in a custom PROMPT working
@@ -288,5 +292,7 @@ if [ "$_bp_auto" = 0 ]; then
     _bp_on "$_bp_here" eager
     echo "borgport ready ($BORGPORT_ROOT) — run \`bp\` for an overview (it switches off by itself when the stick is removed)"
 fi
-# Auto mode: nothing is printed while the rc file loads (powerlevel10k's
-# instant prompt would complain); the first prompt picks up the stick.
+# Auto mode: nothing is printed while the rc file loads or at the first
+# prompt (powerlevel10k's instant prompt would complain); the first prompt
+# picks up the stick silently.
+_bp_starting=1
