@@ -182,7 +182,9 @@ when the output isn't a terminal, with `NO_COLOR=1` or `TERM=dumb`;
   history in `meta/` are encrypted too, so a copy in a plain NAS folder leaks
   no file names.
 - **Session.** After `unlock` (or the first password prompt), the decrypted
-  vault lives only in the memory of a small background process. It ends after
+  vault and the master password live only in the memory of a small background
+  process, so `project add`/`rename` don't ask again. Destructive commands
+  (`cleanup`, `drop`, `project delete`) and `passwd` still ask on purpose. It ends after
   15 minutes idle, after 2 hours at the latest, or as soon as the stick is
   removed (`settings.idle_minutes` / `max_minutes`). `lock` ends it now.
 - **Temporary data** (extracted files for `get`, `diff --content`, `browse`)

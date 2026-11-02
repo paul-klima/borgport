@@ -178,7 +178,7 @@ pub fn setup(dir: Option<String>, unencrypted_ok: bool) -> Result<()> {
 
     std::env::set_var("BORGPORT_ROOT", &root);
     let ctx = Ctx::open()?; // registers this PC (asks for its name)
-    ctx.start_session(&vault)?;
+    ctx.start_session(&vault, &master)?;
     if root.join("bin/borg").is_file() || util::which("borg") {
         // fine
     } else {

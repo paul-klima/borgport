@@ -17,8 +17,8 @@ pub fn unlock() -> Result<()> {
             return Ok(());
         }
     }
-    let (vault, _) = ctx.vault_fresh()?;
-    ctx.start_session(&vault)?;
+    let (vault, master) = ctx.vault_fresh()?;
+    ctx.start_session(&vault, &master)?;
     let (idle, max) = stick::session_limits(&ctx.cfg);
     println!(
         "unlocked — locks after {} idle, after {} at the latest, or when the stick is removed",
@@ -59,6 +59,9 @@ pub fn passwd() -> Result<()> {
     }
     let _lock = ctx.stick.lock()?;
     vault.save(&ctx.stick.vault_path(), &new)?;
+    if crate::agent::status(&ctx.stick.info.set_id).is_some() {
+        ctx.start_session(&vault, &new)?;
+    }
     println!("master password changed");
     println!("note: copies made earlier with `stick clone` still open with the old password until you clone again");
     Ok(())

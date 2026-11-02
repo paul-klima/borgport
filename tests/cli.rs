@@ -569,6 +569,28 @@ fn unlock_while_unlocked_needs_no_password() {
 }
 
 #[test]
+fn unlocked_session_covers_project_add_and_rename() {
+    let s = Stick::new();
+    s.with_project();
+    s.ok("A", &["unlock"]);
+    let o = s.raw("A", &["project", "rename", "webapp", "shop"], None);
+    assert!(o.status.success(), "{}", err(&o));
+    let p = s.path("a/other");
+    write(&p.join("x"), "x");
+    let o = s.raw("A", &["project", "add", "other", p.to_str().unwrap()], None);
+    assert!(o.status.success(), "{}", err(&o));
+    // after a password change the session knows the new one
+    let mut c = s.cmd("A", &["passwd"], Some(PW));
+    c.env("BORGPORT_NEW_MASTER", "a new password");
+    assert!(c.output().unwrap().status.success());
+    let o = s.raw("A", &["project", "rename", "shop", "webapp"], None);
+    assert!(o.status.success(), "{}", err(&o));
+    // destructive actions still need the password typed
+    let o = s.raw("A", &["drop", "webapp", "#1"], None);
+    assert!(!o.status.success());
+}
+
+#[test]
 fn undo_explains_itself() {
     let s = Stick::new();
     s.with_project();

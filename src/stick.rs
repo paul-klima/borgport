@@ -436,8 +436,24 @@ impl Ctx {
         }
         let pw = prompt_master("Master password: ")?;
         let v = Vault::open(&self.stick.vault_path(), &pw)?;
-        self.start_session(&v)?;
+        self.start_session(&v, &pw)?;
         Ok(v)
+    }
+
+    /// Vault plus master password, for changes that re-encrypt the vault
+    /// (project add/rename): from the running session if unlocked,
+    /// otherwise asked for (which starts a session). The vault is always
+    /// read from the stick, so it is current.
+    pub fn vault_for_change(&self) -> Result<(Vault, String)> {
+        if let Some(pw) = crate::agent::master(&self.stick.info.set_id) {
+            let v = Vault::open(&self.stick.vault_path(), &pw)?;
+            return Ok((v, pw));
+        }
+        let (v, pw) = self.vault_fresh()?;
+        if master_from_env()?.is_none() {
+            self.start_session(&v, &pw)?;
+        }
+        Ok((v, pw))
     }
 
     /// The vault if it can be had without asking (running session or
@@ -464,12 +480,13 @@ impl Ctx {
         Ok((v, pw))
     }
 
-    pub fn start_session(&self, v: &Vault) -> Result<()> {
+    pub fn start_session(&self, v: &Vault, master: &str) -> Result<()> {
         let (idle, max) = session_limits(&self.cfg);
         crate::agent::start(
             &self.stick.root,
             &self.stick.info.set_id,
             &v.to_toml()?,
+            master,
             idle,
             max,
         )

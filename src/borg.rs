@@ -105,6 +105,15 @@ fn run_live(
     }
     let mut cmd = command(env, cwd, &args);
     cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    // borg writes into our pipe, so it can't see the terminal width; without
+    // it long progress lines (deep paths) wrap and `\r` stops overwriting them.
+    if tty {
+        if let Ok(ws) = rustix::termios::tcgetwinsize(std::io::stderr()) {
+            if ws.ws_col > 0 {
+                cmd.env("COLUMNS", ws.ws_col.to_string());
+            }
+        }
+    }
     if let Some(p) = log.parent() {
         let _ = std::fs::create_dir_all(p);
     }

@@ -92,7 +92,7 @@ pub fn add(name: Option<String>, path: Option<String>) -> Result<()> {
         bail!("project `{name}` already exists — on another PC? fetch it: borgport get {name} --path {}", path.display());
     }
     check_overlap(&ctx, &path, None)?;
-    let (mut vault, master) = ctx.vault_fresh()?;
+    let (mut vault, master) = ctx.vault_for_change()?;
     let repo = ctx.stick.repo(&name);
     let passphrase = util::random_hex(32)?;
     let keyfile = crate::borg::init_repo(&ctx.stick.root, &repo, &passphrase, &ctx.cfg)?;
@@ -115,11 +115,7 @@ pub fn add(name: Option<String>, path: Option<String>) -> Result<()> {
     let excludes = proj.excludes(&ctx.cfg);
     ctx.projects.projects.insert(name.clone(), proj);
     ctx.projects.save(&ctx.stick.root)?;
-    if crate::agent::status(&ctx.stick.info.set_id).is_some() {
-        ctx.refresh_session(&vault)?;
-    } else {
-        ctx.start_session(&vault)?;
-    }
+    ctx.refresh_session(&vault)?;
     println!("added project `{name}` → {}", path.display());
     println!("never saved: {}", excludes.join(", "));
     println!("  (change with `borgport project exclude add|rm {name} <pattern>`)");
@@ -196,7 +192,7 @@ fn rename(project: String, new_name: String) -> Result<()> {
     if ctx.projects.projects.contains_key(&new_name) {
         bail!("project `{new_name}` already exists");
     }
-    let (mut vault, master) = ctx.vault_fresh()?;
+    let (mut vault, master) = ctx.vault_for_change()?;
     let secret = vault
         .projects
         .remove(&project)

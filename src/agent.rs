@@ -29,6 +29,10 @@ struct Response {
     ok: bool,
     #[serde(default)]
     vault: Option<String>,
+    /// The master password, so vault changes (project add/rename) don't
+    /// have to ask again. It unlocks nothing the vault itself doesn't.
+    #[serde(default)]
+    master: Option<String>,
     #[serde(default)]
     idle_left: u64,
     #[serde(default)]
@@ -61,9 +65,21 @@ fn request_pid(set_id: &str, req: &Request) -> Option<(Response, i32)> {
     Some((serde_json::from_str(&resp).ok()?, pid))
 }
 
+/// What the session handed to the agent at start (read from its stdin).
+#[derive(Serialize, Deserialize)]
+struct Handover {
+    vault: String,
+    master: String,
+}
+
 /// The cached vault (TOML), refreshing the idle timer. `None` = locked.
 pub fn get(set_id: &str) -> Option<String> {
     request(set_id, &Request::Get).and_then(|r| r.vault)
+}
+
+/// The cached master password (refreshing the idle timer). `None` = locked.
+pub fn master(set_id: &str) -> Option<String> {
+    request(set_id, &Request::Get).and_then(|r| r.master)
 }
 
 /// Replace the cached vault (after it changed on disk). No-op when locked.
@@ -100,7 +116,14 @@ pub fn stop(set_id: &str) -> bool {
 }
 
 /// Start an agent holding `vault_toml` (replacing a running one).
-pub fn start(stick_root: &Path, set_id: &str, vault_toml: &str, idle: u64, max: u64) -> Result<()> {
+pub fn start(
+    stick_root: &Path,
+    set_id: &str,
+    vault_toml: &str,
+    master: &str,
+    idle: u64,
+    max: u64,
+) -> Result<()> {
     stop(set_id);
     let exe = std::env::current_exe().context("locating borgport binary")?;
     let mut cmd = Command::new(exe);
@@ -127,7 +150,13 @@ pub fn start(stick_root: &Path, set_id: &str, vault_toml: &str, idle: u64, max: 
         .stdin
         .take()
         .context("agent stdin")?
-        .write_all(vault_toml.as_bytes())
+        .write_all(
+            serde_json::to_string(&Handover {
+                vault: vault_toml.to_string(),
+                master: master.to_string(),
+            })?
+            .as_bytes(),
+        )
         .context("handing vault to agent")?;
     // Wait until it answers.
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -142,8 +171,13 @@ pub fn start(stick_root: &Path, set_id: &str, vault_toml: &str, idle: u64, max: 
 
 /// Agent main loop (`borgport __agent <root> <set_id> <idle> <max>`).
 pub fn serve(root: PathBuf, set_id: String, idle: u64, max: u64) -> Result<()> {
-    let mut vault = String::new();
-    std::io::stdin().read_to_string(&mut vault)?;
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    let Handover {
+        mut vault,
+        mut master,
+    } = serde_json::from_str(&input).context("reading the session handover")?;
+    wipe(&mut input);
     let sock = socket_path(&set_id)?;
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).context("binding agent socket")?;
@@ -190,6 +224,7 @@ pub fn serve(root: PathBuf, set_id: String, idle: u64, max: u64) -> Result<()> {
                     Ok(Request::Get) => {
                         last_use = Instant::now();
                         resp.vault = Some(vault.clone());
+                        resp.master = Some(master.clone());
                     }
                     Ok(Request::Put { vault: v }) => {
                         last_use = Instant::now();
@@ -215,11 +250,17 @@ pub fn serve(root: PathBuf, set_id: String, idle: u64, max: u64) -> Result<()> {
         }
     };
     // Best-effort wipe of the plaintext before exit.
+    wipe(&mut vault);
+    wipe(&mut master);
+    let _ = std::fs::remove_file(&sock);
+    result
+}
+
+fn wipe(s: &mut str) {
+    // SAFETY: zero bytes are valid UTF-8.
     unsafe {
-        for b in vault.as_bytes_mut() {
+        for b in s.as_bytes_mut() {
             std::ptr::write_volatile(b, 0);
         }
     }
-    let _ = std::fs::remove_file(&sock);
-    result
 }
