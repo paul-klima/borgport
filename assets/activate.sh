@@ -15,7 +15,9 @@
 #
 # While active:
 #   - `borgport` and `bp` are on PATH, with tab completion for both,
-#   - the prompt shows "bp unlocked" (green) / "bp locked" (yellow),
+#   - once you used bp/borgport in a shell, its prompt shows "bp unlocked"
+#     (green) / "bp locked" (yellow) — other shells stay as they are
+#     (BORGPORT_PROMPT_WHEN=always: show it in every shell),
 #   - when the stick goes away (eject, unplugged) all of it is removed
 #     again by itself.
 #
@@ -166,6 +168,11 @@ _bp_off() {
     unset BORGPORT_ROOT BORGPORT_ACTIVE BORGPORT_AGENT_SOCK
 }
 
+# bp / borgport as functions, to know this shell uses borgport (the prompt
+# segment and messages only appear in such shells).
+bp() { _bp_used=1; command bp "$@"; }
+borgport() { _bp_used=1; command borgport "$@"; }
+
 # Every prompt: notice a removed stick (eject / unplugged) or, in auto
 # mode, a newly plugged one. File tests only — no programs are started.
 _bp_tick() {
@@ -173,6 +180,7 @@ _bp_tick() {
     # prompt counts it as start-up, and the prompt segment shows it anyway.
     local quiet="${_bp_starting:-}"
     _bp_starting=
+    [ -n "${_bp_used:-}" ] || [ "${BORGPORT_PROMPT_WHEN:-used}" = always ] || quiet=1
     if [ -n "${BORGPORT_ROOT:-}" ] && [ ! -f "$BORGPORT_ROOT/stick.toml" ]; then
         _bp_off
         [ -n "$quiet" ] || echo "borgport: stick removed — bp is gone from this shell"
@@ -188,6 +196,7 @@ _bp_text() {
     _bp_txt=
     _bp_state=
     [ -n "${BORGPORT_ROOT:-}" ] || return 0
+    [ -n "${_bp_used:-}" ] || [ "${BORGPORT_PROMPT_WHEN:-used}" = always ] || return 0
     if [ -S "$BORGPORT_AGENT_SOCK" ]; then
         _bp_state=unlocked
         _bp_txt="${BORGPORT_PROMPT_UNLOCKED:-bp unlocked}"
@@ -281,14 +290,15 @@ borgport_deactivate() {
         PS1="${PS1#"${_bp_prefix:-}"}"
     fi
     [ "$_bp_auto" = 1 ] && echo "borgport: off for this shell (new shells pick up the stick again; stop that: borgport shell uninstall)"
-    unset _bp_prefix _bp_state _bp_txt _bp_added_p10k _bp_found _bp_sid _bp_here _bp_auto _bp_known _bp_starting
+    unset _bp_prefix _bp_state _bp_txt _bp_added_p10k _bp_found _bp_sid _bp_here _bp_auto _bp_known _bp_starting _bp_used
     unset -f _bp_read_sid _bp_is_known _bp_find _bp_on _bp_off _bp_tick _bp_text _bp_lazy_zsh \
-        _bp_lazy_bash prompt_borgport _bp_zsh_prefix _bp_bash_prompt borgport_deactivate 2>/dev/null
+        _bp_lazy_bash prompt_borgport _bp_zsh_prefix _bp_bash_prompt borgport_deactivate bp borgport 2>/dev/null
     # keep $(borgport_prompt_info) in a custom PROMPT working
     borgport_prompt_info() { :; }
 }
 
 if [ "$_bp_auto" = 0 ]; then
+    _bp_used=1 # sourced by hand: show it right away
     _bp_on "$_bp_here" eager
     echo "borgport ready ($BORGPORT_ROOT) — run \`bp\` for an overview (it switches off by itself when the stick is removed)"
 fi
