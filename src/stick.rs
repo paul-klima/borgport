@@ -18,6 +18,9 @@ pub const DIR_NAME: &str = "borgport";
 pub struct Stick {
     pub root: PathBuf,
     pub info: StickInfo,
+    /// Highest generation of this stick set this PC has seen (a promoted
+    /// copy raises it; an older stick is then refused for writing).
+    pub seen_generation: u32,
 }
 
 /// Does `dir` look like a stick root?
@@ -105,7 +108,12 @@ impl Stick {
                 std::env::set_var("PATH", joined);
             }
         }
-        Ok(Stick { root, info })
+        let seen_generation = remember_generation(&info);
+        Ok(Stick {
+            root,
+            info,
+            seen_generation,
+        })
     }
 
     pub fn lock(&self) -> Result<StickLock> {
@@ -128,6 +136,16 @@ impl Stick {
             bail!(
                 "this is a replica (made by `stick clone`) — it is read-only.\n\
                  Use the primary stick, or if the primary is lost: `borgport stick promote`."
+            );
+        }
+        if self.seen_generation > self.info.generation {
+            bail!(
+                "this stick was replaced: this PC has used a promoted copy of it (generation {} > {}).\n\
+                 Saving here would create a second, conflicting primary. Use the new primary, and\n\
+                 refresh this stick from it: borgport stick clone {}   (run on the new primary)",
+                self.seen_generation,
+                self.info.generation,
+                self.root.parent().unwrap_or(&self.root).display()
             );
         }
         Ok(())
@@ -173,6 +191,29 @@ fn machine_source() -> String {
         }
     }
     util::hostname()
+}
+
+/// Record the stick generation in this PC's config; returns the highest
+/// generation seen for this stick set (best effort: no HOME, no record).
+pub fn remember_generation(info: &StickInfo) -> u32 {
+    let Some(home) = std::env::var_os("HOME") else {
+        return info.generation;
+    };
+    let file = PathBuf::from(home)
+        .join(".config/borgport")
+        .join(format!("generation-{}", info.set_id));
+    let seen: u32 = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    if info.generation > seen {
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ =
+            crate::fsutil::atomic_write(&file, format!("{}\n", info.generation).as_bytes(), 0o600);
+    }
+    seen.max(info.generation)
 }
 
 /// Host-side salt, written only when a cloned VM must be told apart.
@@ -446,7 +487,12 @@ impl Ctx {
     /// read from the stick, so it is current.
     pub fn vault_for_change(&self) -> Result<(Vault, String)> {
         if let Some(pw) = crate::agent::master(&self.stick.info.set_id) {
-            let v = Vault::open(&self.stick.vault_path(), &pw)?;
+            let v = Vault::open(&self.stick.vault_path(), &pw).map_err(|_| {
+                anyhow::anyhow!(
+                    "the master password was changed (on another PC?) since this session was unlocked — \
+                     run `borgport lock`, then try again"
+                )
+            })?;
             return Ok((v, pw));
         }
         let (v, pw) = self.vault_fresh()?;

@@ -93,6 +93,18 @@ pub fn cleanup(project: Option<String>, dry_run: bool) -> Result<()> {
     let token = project.clone().unwrap_or_else(|| "cleanup".into());
     let (vault, _) = confirm_destructive(&ctx, "Deleted versions cannot be brought back.", &token)?;
     let _lock = ctx.stick.lock()?;
+    // Another command may have run while we waited for the confirmation:
+    // re-check under the lock that nothing listed became protected.
+    for (n, del) in &plan {
+        let meta = ctx.meta(n, &vault)?;
+        let prot = protected(&meta)?;
+        if let Some(v) = del.iter().find(|v| prot.contains(&v.seq)) {
+            bail!(
+                "`{n}` #{} is in use now (a PC's folder is based on it) — nothing deleted; run cleanup again",
+                v.seq
+            );
+        }
+    }
     let before = crate::fsutil::free_bytes(&ctx.stick.root).unwrap_or(0);
     for (n, del) in &plan {
         let meta = ctx.meta(n, &vault)?;
@@ -130,15 +142,30 @@ pub fn drop(project: String, version: String) -> Result<()> {
             v.seq
         );
     }
+    let only_copy = match v.kind {
+        crate::meta::VersionKind::Parked => {
+            "\n  It holds local changes that were set aside by `get --save-first` — maybe their only copy."
+        }
+        crate::meta::VersionKind::Safety => {
+            "\n  It holds a folder's state from before a get — maybe the only copy of that work."
+        }
+        _ => "",
+    };
     let (vault, _) = confirm_destructive(
         &ctx,
         &format!(
-            "Delete {} of `{project}` for good?",
+            "Delete {} of `{project}` for good?{only_copy}",
             describe(&v, &ctx.machines)
         ),
         &project,
     )?;
     let _lock = ctx.stick.lock()?;
+    if protected(&meta)?.contains(&v.seq) {
+        bail!(
+            "#{} came into use meanwhile (a PC's folder is based on it) — nothing deleted",
+            v.seq
+        );
+    }
     let borg = open_borg(&ctx, &vault, &project)?;
     borg.delete(std::slice::from_ref(&v.archive))?;
     let mut vs = meta.versions()?;
@@ -236,6 +263,12 @@ pub fn check(project: Option<String>, full: bool) -> Result<()> {
                 println!("  `{n}`: version #{} has no file index", v.seq);
             }
         }
+        let known: BTreeSet<&String> = vs.list.iter().map(|v| &v.archive).collect();
+        let orphans = archives.iter().filter(|a| !known.contains(a)).count();
+        if orphans > 0 {
+            problems += 1;
+            println!("  `{n}`: {orphans} archive(s) are not in the version list (meta data lost, or an interrupted save)");
+        }
         println!("  `{n}`: {} version(s) ok", vs.list.len());
     }
     if problems > 0 {
@@ -279,13 +312,60 @@ pub fn validate(repair: bool) -> Result<()> {
         if !ctx.stick.repo(n).is_dir() || !vault.projects.contains_key(n) {
             continue;
         }
-        let known: BTreeSet<String> = ctx
-            .meta(n, &vault)?
-            .versions()?
-            .list
-            .into_iter()
-            .map(|v| v.archive)
-            .collect();
+        let meta = ctx.meta(n, &vault)?;
+        let vs = meta.versions()?;
+        for v in &vs.list {
+            if meta.index(v.seq).is_err() {
+                note(format!(
+                    "`{n}`: the file index of #{} is missing — `--repair` rebuilds it",
+                    v.seq
+                ));
+            }
+        }
+        // Every PC's position, undo record and journal must point at
+        // versions that exist (a deleted one leaves that PC stuck).
+        for m in meta.workspace_machines() {
+            let who = ctx.machines.label(&m);
+            let mut ws = meta.workspace(&m)?.unwrap_or_default();
+            let mut dirty = false;
+            if let Some(b) = ws.base.filter(|b| vs.get(*b).is_none()) {
+                if !repair {
+                    note(format!("`{n}`: PC `{who}` is based on #{b}, which no longer exists — `--repair` resets it (its next get asks before overwriting)"));
+                }
+                ws.base = None;
+                dirty = true;
+            }
+            if let Some(u) = &ws.undo {
+                let refs = [u.base_before, u.safety, Some(u.target), u.redo_base];
+                if refs.iter().flatten().any(|s| vs.get(*s).is_none()) {
+                    if !repair {
+                        note(format!("`{n}`: PC `{who}`'s undo record points to a deleted version — `--repair` drops it"));
+                    }
+                    ws.undo = None;
+                    dirty = true;
+                }
+            }
+            if repair && dirty {
+                let _lock = ctx.stick.lock()?;
+                meta.save_workspace(&m, &ws)?;
+                println!("  `{n}`: fixed the record of PC `{who}`");
+            }
+            if let Some(j) = meta.journal(&m)? {
+                if vs.get(j.target).is_none() {
+                    if repair {
+                        let _lock = ctx.stick.lock()?;
+                        meta.clear_journal(&m);
+                        println!(
+                            "  `{n}`: dropped PC `{who}`'s interrupted get of the deleted #{}",
+                            j.target
+                        );
+                    } else {
+                        note(format!("`{n}`: PC `{who}` has an interrupted get of the deleted #{} — `--repair` drops it", j.target));
+                    }
+                }
+            }
+        }
+        let known: BTreeSet<String> = vs.list.into_iter().map(|v| v.archive).collect();
         let orphans: Vec<String> = open_borg(&ctx, &vault, n)?
             .archives_with_comments()?
             .into_iter()
@@ -337,9 +417,18 @@ fn repair_meta(ctx: &Ctx, vault: &Vault, name: &str) -> Result<()> {
             Ok(mut v) => {
                 v.archive = archive.clone();
                 if vs.get(v.seq).is_some() {
-                    v.seq = vs.next_seq(); // its number was reused meanwhile
+                    // Its number was reused meanwhile. Import it under a new
+                    // number as parked, so it never poses as "latest".
+                    v.seq = vs.next_seq();
+                    v.kind = crate::meta::VersionKind::Parked;
+                    v.parent = None;
+                    println!(
+                        "  `{name}`: imported {archive} as #{} (parked — its number was taken)",
+                        v.seq
+                    );
+                } else {
+                    println!("  `{name}`: imported {archive} as #{}", v.seq);
                 }
-                println!("  `{name}`: imported {archive} as #{}", v.seq);
                 vs.list.push(v);
                 fixed += 1;
             }
@@ -356,17 +445,17 @@ fn repair_meta(ctx: &Ctx, vault: &Vault, name: &str) -> Result<()> {
             for it in borg.items(&v.archive)? {
                 let kind = match it.kind {
                     'd' => crate::scan::Kind::Dir,
-                    'l' => crate::scan::Kind::Symlink(Vec::new()),
+                    'l' => crate::scan::Kind::Symlink(it.link.into_bytes()),
                     '-' => crate::scan::Kind::File,
-                    _ => crate::scan::Kind::Other,
+                    _ => continue, // FIFOs etc. aren't tracked
                 };
                 idx.entries.insert(
                     it.path.into_bytes(),
                     crate::scan::Entry {
                         kind,
-                        size: it.size,
+                        size: if it.kind == '-' { it.size } else { 0 },
                         mtime: 0,
-                        mode: 0o644,
+                        mode: it.mode,
                         hash: None,
                         ino: 0,
                         ctime: 0,

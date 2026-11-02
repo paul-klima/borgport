@@ -30,6 +30,8 @@ pub struct GetOpts {
     pub dry_run: bool,
     /// Make the folder exactly the target (undo): base-only files go too.
     pub exact: bool,
+    /// Run by `undo` (different advice when it has to refuse).
+    pub undoing: bool,
 }
 
 pub fn get(project: Option<String>, mut o: GetOpts) -> Result<()> {
@@ -70,8 +72,19 @@ pub fn get(project: Option<String>, mut o: GetOpts) -> Result<()> {
     let target = resolve(&versions, &ctx.machines, o.version.as_deref())?.clone();
 
     let dest = if let Some(t) = &o.to {
-        let p = fsutil::to_absolute(t)?;
+        let p = fsutil::resolve_existing(&fsutil::to_absolute(t)?);
         fsutil::check_workspace_path(&p, &ctx.stick.root)?;
+        if let Some((other, _)) = ctx
+            .projects
+            .projects
+            .iter()
+            .find(|(_, pr)| pr.paths.get(&ctx.machine).is_some_and(|f| p.starts_with(f)))
+        {
+            bail!(
+                "--to {} is inside the folder of project `{other}` — the copy would be saved with it; choose a folder outside",
+                p.display()
+            );
+        }
         if p.exists()
             && fs::read_dir(&p)
                 .map(|mut r| r.next().is_some())
@@ -90,6 +103,38 @@ pub fn get(project: Option<String>, mut o: GetOpts) -> Result<()> {
             (None, None) => ask_folder(&ctx, &name)?,
         };
         fsutil::check_workspace_path(&p, &ctx.stick.root)?;
+        if !o.paths.is_empty() {
+            o.paths = super::project_paths(&p, &o.paths)?;
+        }
+        // Switching this PC to another folder: don't silently leave unsaved
+        // work behind in the old one (it would no longer be tracked).
+        if let Some(old) = ctx.path_here(&name).filter(|old| *old != p && old.is_dir()) {
+            let base = meta.workspace(&ctx.machine)?.and_then(|w| w.base);
+            let ex = super::excludes_for(&ctx, &name)?;
+            let bidx = match base {
+                Some(b) => meta.index(b)?.without_excluded(&ex),
+                None => Index::default(),
+            };
+            let disk = scan::scan(
+                &old,
+                &ex,
+                meta.workspace_index(&ctx.machine)?.as_ref(),
+                false,
+            )?
+            .index;
+            let (changes, refs) = plan::local_changes(&bidx, &disk);
+            if !changes.is_empty() || refs {
+                bail!(Exit::declined(format!(
+                    "✋ this PC's folder for `{name}` is {} and it has {} unsaved change(s).\n\
+                     Switching to {} would leave them untracked. First:\n  \
+                     borgport save {name}                 (then get --path again), or\n  \
+                     borgport project move {name} <dir>   (if the folder just moved)",
+                    old.display(),
+                    changes.len() + usize::from(refs),
+                    p.display()
+                )));
+            }
+        }
         Dest::Workspace(p)
     };
     run(&ctx, &vault, &lock, &name, &target, dest, &o, None)
@@ -209,11 +254,11 @@ fn run(
         Some(j) => j.base_before,
         None => ws.base,
     };
-    let mut base_idx = match base_seq {
-        Some(b) if tracked => Some(meta.index(b)?),
+    let base_idx = match base_seq {
+        Some(b) if tracked => Some(meta.index(b)?.without_excluded(&ex)),
         _ => None,
     };
-    let target_idx = meta.index(target.seq)?;
+    let target_idx = meta.index(target.seq)?.without_excluded(&ex);
     let only = norm_paths(&o.paths);
     let ff =
         |base: Option<u32>| o.exact || base.is_some_and(|b| versions.descends_from(target.seq, b));
@@ -226,6 +271,67 @@ fn run(
         ff(base_seq),
     );
     let mut new_base = base_seq;
+    let mut safety = resume.as_ref().and_then(|j| j.safety);
+    let mut overwrite_used = o.overwrite;
+    let hint = Hint {
+        name,
+        path: match (&o.path, &dest) {
+            (Some(_), Dest::Workspace(d)) => Some(d.clone()),
+            _ => None,
+        },
+        resume: resume.is_some(),
+        undoing: o.undoing,
+        back: target.seq,
+    };
+
+    // The target doesn't build on this folder's version (a parallel line,
+    // or this folder sits on a safety/parked version): getting it would
+    // quietly undo saved work of that version. Only an explicitly named
+    // version, --overwrite or undo may do that.
+    if tracked
+        && !o.overwrite
+        && !o.exact
+        && o.version.is_none()
+        && only.is_empty()
+        && base_seq.is_some_and(|b| b != target.seq)
+        && !ff(base_seq)
+    {
+        let b = base_seq.unwrap_or(0);
+        let anc_idx = match versions.common_ancestor(b, target.seq) {
+            Some(a) => Some(meta.index(a)?.without_excluded(&ex)),
+            None => None,
+        };
+        let undone = plan::reverted(
+            base_idx.as_ref().unwrap(),
+            anc_idx.as_ref(),
+            &target_idx,
+            &only,
+        );
+        if !undone.is_empty() {
+            let b = base_seq.and_then(|b| versions.get(b));
+            println!(
+                "✋ {} doesn't build on this folder's {} — it was saved from an older version.\n   \
+                 Getting it would undo {} change(s) of {}:",
+                describe(target, &ctx.machines),
+                b.map(|b| format!("#{}", b.seq)).unwrap_or_default(),
+                undone.len(),
+                b.map(|b| describe(b, &ctx.machines)).unwrap_or_default(),
+            );
+            list(&undone, 15);
+            let bn = base_seq.unwrap_or(0);
+            println!("Nothing is lost either way (#{bn} stays on the stick). Choose:");
+            println!(
+                "  borgport diff {name} #{bn} #{}      see what differs",
+                target.seq
+            );
+            println!("  borgport get {name} --to <dir>     look at #{} side by side, combine by hand, then save", target.seq);
+            println!("  borgport get {name} --overwrite    switch to #{} anyway (`borgport undo {name}` goes back)", target.seq);
+            if p.has_conflicts() {
+                println!("  (this folder also has unsaved changes — --overwrite keeps them in a safety version)");
+            }
+            bail!(Exit::declined("nothing changed"));
+        }
+    }
 
     if p.has_conflicts() && !o.overwrite {
         if o.save_first && tracked && !o.dry_run {
@@ -241,26 +347,37 @@ fn run(
                     dry_run: false,
                     verbose: false,
                     kind: VersionKind::Parked,
-                    source: None,
+                    source: Some(&dir),
                 },
             )?;
             if let Saved::New { version, .. } = saved {
                 println!("parked your local changes as #{0} — kept in `borgport log` (get them back: borgport get {name} #{0} --to <dir>)", version.seq);
                 new_base = Some(version.seq);
-                base_idx = Some(meta.index(version.seq)?);
-                disk = scan_disk(meta.workspace_index(&ctx.machine)?.as_ref())?;
+                safety = Some(version.seq);
+                overwrite_used = true;
+                // The local changes are safe in the parked version now, so
+                // they may be replaced; deletions are still judged against
+                // the original base (what the other PC deleted).
+                disk = scan_disk(cache.as_ref())?;
                 p = plan::plan(
                     base_idx.as_ref(),
                     &disk,
                     &target_idx,
                     &only,
-                    false,
-                    ff(new_base),
+                    true,
+                    ff(base_seq),
                 );
+                if !p.conflicts.is_empty() {
+                    println!(
+                        "  now replaced or deleted (your versions are in #{}):",
+                        version.seq
+                    );
+                    list(&p.conflicts, 15);
+                }
             }
         }
-        if p.has_conflicts() {
-            print_conflicts(&p, name, base_seq, &ctx.machines, &versions);
+        if p.has_conflicts() && !o.save_first || o.save_first && safety.is_none() {
+            print_conflicts(&p, &hint, base_seq, &ctx.machines, &versions);
             bail!(Exit::declined("nothing changed"));
         }
     }
@@ -312,8 +429,8 @@ fn run(
     }
 
     // A safety version whenever content that's in no version would go.
-    let lose_local = o.overwrite && !p.conflicts.is_empty();
-    let mut safety = resume.as_ref().and_then(|j| j.safety);
+    // (Not for undo/redo: they only run from a state that is in a version.)
+    let lose_local = o.overwrite && !p.conflicts.is_empty() && !o.undoing;
     if tracked && safety.is_none() && (lose_local || !extra_delete.is_empty()) && dir.is_dir() {
         let msg = format!("auto: before get #{}", target.seq);
         if let Saved::New { version, .. } = save_one(
@@ -327,7 +444,7 @@ fn run(
                 dry_run: false,
                 verbose: false,
                 kind: VersionKind::Safety,
-                source: None,
+                source: Some(&dir),
             },
         )? {
             println!(
@@ -367,13 +484,34 @@ fn run(
             base_before: new_base,
             safety,
             target: target.seq,
+            redo: false,
+            partial: false,
+            paths: Vec::new(),
+            redo_base: base_seq,
+            redo_overwrite: overwrite_used,
         });
         finish(ctx, &meta, name, &dir, &ex, target, undo, &disk)?;
     } else if tracked {
         meta.clear_journal(&ctx.machine);
-        println!(
-            "note: only part of the project was fetched, so this folder now counts as changed"
-        );
+        // Undo of a partial get: put those paths back from the safety
+        // version (if nothing was overwritten there's nothing to undo).
+        let mut ws = meta.workspace(&ctx.machine)?.unwrap_or_default();
+        ws.undo = safety.map(|s| Undo {
+            base_before: base_seq,
+            safety: Some(s),
+            target: target.seq,
+            redo: false,
+            partial: true,
+            paths: o.paths.clone(),
+            redo_base: None,
+            redo_overwrite: false,
+        });
+        meta.save_workspace(&ctx.machine, &ws)?;
+        if !o.undoing {
+            println!(
+                "note: only part of the project was fetched, so this folder now counts as changed"
+            );
+        }
     }
     println!(
         "done: {} written, {} deleted{}",
@@ -444,26 +582,61 @@ fn list(paths: &[RelPath], max: usize) {
     }
 }
 
+/// How to phrase the "choose" advice when `get` has to refuse.
+struct Hint<'a> {
+    name: &'a str,
+    /// `--path` was given (a new folder): the advice must repeat it.
+    path: Option<PathBuf>,
+    resume: bool,
+    undoing: bool,
+    /// For undo: the version it goes back to.
+    back: u32,
+}
+
 fn print_conflicts(
     p: &Plan,
-    name: &str,
+    h: &Hint,
     base: Option<u32>,
     machines: &crate::config::Machines,
     vs: &crate::meta::Versions,
 ) {
-    let since = match base.and_then(|b| vs.get(b)) {
-        Some(b) => format!("since {}", describe(b, machines)),
-        None => "and this folder was never saved or fetched".into(),
-    };
-    println!("✋ this folder has local changes {since} that the version would overwrite:");
+    let name = h.name;
+    if h.undoing {
+        println!("✋ you changed these files since then — undo would overwrite them:");
+        list(&p.conflicts, 15);
+        println!("Go back anyway, keeping these edits in a safety version:");
+        println!("  borgport get {name} #{} --overwrite", h.back);
+        println!("(look at them first: borgport diff {name})");
+        return;
+    }
+    match base.and_then(|b| vs.get(b)) {
+        Some(b) => println!(
+            "✋ this folder has local changes since {} that the version would overwrite or delete:",
+            describe(b, machines)
+        ),
+        None => println!(
+            "✋ this folder was never saved or fetched, and the version would overwrite or delete these files in it:"
+        ),
+    }
     list(&p.conflicts, 15);
     if p.ref_conflict {
         println!("    git: local commits/branches differ from the saved state");
     }
+    let mut cmd = format!("borgport get {name}");
+    if h.resume {
+        cmd.push_str(" --resume");
+    }
+    if let Some(d) = &h.path {
+        cmd.push_str(&format!(" --path {}", d.display()));
+    }
     println!("Choose:");
-    println!("  borgport get {name} --save-first   keep your changes as a version, then get");
-    println!("  borgport get {name} --to <dir>     get it into another folder, compare yourself");
-    println!("  borgport get {name} --overwrite    replace them (a safety version is saved first)");
+    println!("  {cmd} --save-first   keep your changes as a version, then get");
+    if !h.resume {
+        println!(
+            "  borgport get {name} --to <dir>     get it into another folder, compare yourself"
+        );
+    }
+    println!("  {cmd} --overwrite    replace them (a safety version is saved first)");
     println!("  borgport diff {name}               look at the differences first");
 }
 
@@ -496,18 +669,26 @@ fn apply(
     extra: &[RelPath],
 ) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let needed: u64 = p
+    // borg's pattern file is line-based: names with a newline/CR (or that
+    // aren't UTF-8) can't be listed, so then the whole version is extracted.
+    let listable = p
         .updates
         .iter()
-        .filter_map(|x| tidx.entries.get(x))
-        .map(|e| e.size)
-        .sum();
+        .all(|u| std::str::from_utf8(u).is_ok() && !u.contains(&b'\n') && !u.contains(&b'\r'));
+    let needed: u64 = if listable {
+        p.updates
+            .iter()
+            .filter_map(|x| tidx.entries.get(x))
+            .map(|e| e.size)
+            .sum()
+    } else {
+        tidx.bytes()
+    };
     let staging = crate::tmp::TmpDir::new(&ctx.stick.root, needed)?;
     if !p.updates.is_empty() {
         let borg = open_borg(ctx, vault, name)?;
         let pat = staging.path().join(".patterns");
-        let all_utf8 = p.updates.iter().all(|u| std::str::from_utf8(u).is_ok());
-        let patterns = if all_utf8 {
+        let patterns = if listable {
             let mut s: String = p
                 .updates
                 .iter()
@@ -538,21 +719,8 @@ fn apply(
         .ok()
         .and_then(|v| v.parse().ok());
 
-    for d in &p.mkdirs {
-        let to = join(dir, d);
-        if to.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
-            fs::remove_file(&to).with_context(|| format!("replacing {}", to.display()))?;
-        }
-        fs::create_dir_all(&to).with_context(|| format!("creating {}", to.display()))?;
-    }
-    for (n, u) in p.updates.iter().enumerate() {
-        crate::signals::check()?;
-        if fail_after == Some(n) {
-            std::process::exit(99);
-        }
-        let e = tidx.entries.get(u).context("plan/index mismatch")?;
-        replace(&join(&src, u), &join(dir, u), e)?;
-    }
+    // Deletions first: a folder that became a file upstream must be empty
+    // before the file can take its place.
     let mut dels: Vec<&RelPath> = p.auto_delete.iter().chain(extra.iter()).collect();
     dels.sort();
     dels.reverse(); // children before parents
@@ -576,6 +744,21 @@ fn apply(
             }
             fs::remove_file(&path).with_context(|| format!("deleting {}", path.display()))?;
         }
+    }
+    for d in &p.mkdirs {
+        let to = join(dir, d);
+        if to.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+            fs::remove_file(&to).with_context(|| format!("replacing {}", to.display()))?;
+        }
+        fs::create_dir_all(&to).with_context(|| format!("creating {}", to.display()))?;
+    }
+    for (n, u) in p.updates.iter().enumerate() {
+        crate::signals::check()?;
+        if fail_after == Some(n) {
+            std::process::exit(99);
+        }
+        let e = tidx.entries.get(u).context("plan/index mismatch")?;
+        replace(&join(&src, u), &join(dir, u), e)?;
     }
     // Directory modes/mtimes last (deepest first), so read-only dirs could be filled.
     let mut dirs: Vec<(&RelPath, &Entry)> = tidx
@@ -704,34 +887,47 @@ pub fn undo(project: Option<String>) -> Result<()> {
     let vault = ctx.vault()?;
     let lock = ctx.stick.lock()?;
     let meta = ctx.meta(&name, &vault)?;
-    if meta.journal(&ctx.machine)?.is_some() {
-        // An interrupted get: go back to where we were before it.
-        let j = meta.journal(&ctx.machine)?.unwrap();
+    if let Some(j) = meta.journal(&ctx.machine)? {
+        // An interrupted get: go back to where we were before it. The
+        // journal stays until that succeeded (`finish` clears it).
         let back = j.safety.or(j.base_before).context("the interrupted get started from an empty folder — nothing to go back to; use `borgport get --resume`")?;
-        meta.clear_journal(&ctx.machine);
-        return undo_to(&ctx, &vault, &lock, &name, back, j.target, j.base_before);
+        let u = Undo {
+            base_before: j.base_before,
+            safety: j.safety,
+            target: j.target,
+            redo: false,
+            partial: false,
+            paths: Vec::new(),
+            redo_base: j.base_before,
+            redo_overwrite: j.safety.is_some(),
+        };
+        return undo_to(&ctx, &vault, &lock, &name, back, &u);
     }
     let ws = meta.workspace(&ctx.machine)?.unwrap_or_default();
     let u = ws.undo.context(
-        "nothing to undo — `undo` takes back a `get`, and there was none for this project on this PC yet.\n\
+        "nothing to undo — `undo` takes back the most recent `get` on this PC, and there is none to take back\n\
+         (no get yet, a save came after it, or a partial get was already undone).\n\
          to throw away local changes since the last save: borgport get --overwrite (that can be undone)",
     )?;
     let back = u
         .safety
         .or(u.base_before)
         .context("before the last get this folder was empty — nothing to go back to")?;
-    undo_to(&ctx, &vault, &lock, &name, back, u.target, u.base_before)
+    undo_to(&ctx, &vault, &lock, &name, back, &u)
 }
 
+/// Put the folder back to version `back`. Going back (undo) makes it
+/// exactly that version; going forward again (redo) behaves like the
+/// original get (local-only files are kept).
 fn undo_to(
     ctx: &Ctx,
     vault: &Vault,
     lock: &StickLock,
     name: &str,
     back: u32,
-    from: u32,
-    base_before: Option<u32>,
+    u: &Undo,
 ) -> Result<()> {
+    let from = u.target;
     let meta = ctx.meta(name, vault)?;
     let versions = meta.versions()?;
     let target = versions
@@ -741,23 +937,49 @@ fn undo_to(
     let dir = ctx
         .path_here(name)
         .context("no folder for this project on this PC")?;
-    // Pretend the folder is at `from` (what the last get produced).
     let mut ws = meta.workspace(&ctx.machine)?.unwrap_or_default();
-    ws.base = Some(from);
+    let real = ws.clone();
+    if u.redo {
+        // Redo repeats the original get from where it started — but only if
+        // the folder is still exactly what undo left (else edits would go).
+        let ex = super::excludes_for(ctx, name)?;
+        let from_idx = meta.index(from)?.without_excluded(&ex);
+        let cache = meta.workspace_index(&ctx.machine)?;
+        let disk = scan::scan(&dir, &ex, cache.as_ref(), false)?.index;
+        let (changed, refs) = plan::local_changes(&from_idx, &disk);
+        if !changed.is_empty() || refs {
+            println!("✋ you changed these files since the undo — redo would overwrite them:");
+            list(&changed, 15);
+            println!("Get #{back} anyway, keeping these edits in a safety version:");
+            println!("  borgport get {name} #{back} --overwrite");
+            bail!(Exit::declined("nothing changed"));
+        }
+        ws.base = u.redo_base;
+    } else {
+        // Pretend the folder is at `from` (what the last get produced), so
+        // edits made after it count as local changes and are protected.
+        ws.base = Some(from);
+    }
     meta.save_workspace(&ctx.machine, &ws)?;
     let o = GetOpts {
-        version: None,
-        paths: Vec::new(),
+        version: Some(format!("#{back}")),
+        paths: if u.partial {
+            u.paths.clone()
+        } else {
+            Vec::new()
+        },
         to: None,
         path: None,
         save_first: false,
-        overwrite: false,
+        overwrite: u.redo && u.redo_overwrite,
         delete_extra: false,
         resume: false,
         dry_run: false,
-        exact: true,
+        exact: !u.redo,
+        undoing: true,
     };
-    run(
+    let journal = meta.journal(&ctx.machine)?;
+    if let Err(e) = run(
         ctx,
         vault,
         lock,
@@ -766,23 +988,48 @@ fn undo_to(
         Dest::Workspace(dir),
         &o,
         None,
-    )?;
-    // Undoing again goes forward again.
+    ) {
+        // Refused or failed: leave everything as it was.
+        meta.save_workspace(&ctx.machine, &real)?;
+        if let Some(j) = journal {
+            meta.save_journal(&ctx.machine, &j)?;
+        }
+        return Err(e);
+    }
     let mut ws = meta.workspace(&ctx.machine)?.unwrap_or_default();
+    meta.clear_journal(&ctx.machine);
+    if u.partial {
+        ws.base = u.base_before;
+        ws.undo = None;
+        meta.save_workspace(&ctx.machine, &ws)?;
+        println!(
+            "undone — restored from before the get (#{back}): {}",
+            u.paths.join(", ")
+        );
+        return Ok(());
+    }
     ws.undo = Some(Undo {
         base_before: Some(from),
         safety: None,
         target: back,
+        redo: !u.redo,
+        partial: false,
+        paths: Vec::new(),
+        redo_base: u.redo_base,
+        redo_overwrite: u.redo_overwrite,
     });
-    let _ = base_before;
     meta.save_workspace(&ctx.machine, &ws)?;
-    println!(
-        "undone — `{name}` is back to #{back}{}. Run `borgport undo` again to redo (back to #{from}).",
-        if target.kind == crate::meta::VersionKind::Safety {
-            " (your state before the get)"
-        } else {
-            ""
-        }
-    );
+    if u.redo {
+        println!("redone — `{name}` is at #{back} again. `borgport undo` goes back (to #{from}).");
+    } else {
+        println!(
+            "undone — `{name}` is back to #{back}{}. Run `borgport undo` again to redo (back to #{from}).",
+            if target.kind == VersionKind::Safety {
+                " (your state before the get)"
+            } else {
+                ""
+            }
+        );
+    }
     Ok(())
 }

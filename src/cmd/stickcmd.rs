@@ -42,6 +42,53 @@ pub fn clone(dir: String) -> Result<()> {
         if other.role == Role::Primary && other.generation == ctx.stick.info.generation {
             bail!("{} is this same primary stick", dest.display());
         }
+        // Versions only the target has (e.g. saved on an old stick after a
+        // promote) would be lost by the copy: list them and ask.
+        let vault = ctx.vault()?;
+        let mut only_there = Vec::new();
+        for n in ctx.projects.projects.keys() {
+            let here: std::collections::HashSet<String> = ctx
+                .meta(n, &vault)?
+                .versions()?
+                .list
+                .into_iter()
+                .map(|v| v.archive)
+                .collect();
+            let there = crate::meta::Meta::open(
+                &dest,
+                n,
+                &ctx.stick.info.meta_recipient,
+                &vault.meta_identity,
+            )
+            .and_then(|m| m.versions());
+            if let Ok(there) = there {
+                for v in there
+                    .list
+                    .into_iter()
+                    .filter(|v| !here.contains(&v.archive))
+                {
+                    only_there.push(format!(
+                        "{n} #{} ({}, {})",
+                        v.seq,
+                        ctx.machines.label(&v.machine),
+                        crate::output::age(v.time)
+                    ));
+                }
+            }
+        }
+        if !only_there.is_empty() {
+            println!(
+                "{} has versions that this stick doesn't — the copy would delete them:",
+                dest.display()
+            );
+            for v in &only_there {
+                println!("  {v}");
+            }
+            println!("(to keep them, copy them out first — with the borgport on {}: borgport get <project> #N --to <dir>)", dest.display());
+            if !util::stdin_is_tty() || !util::confirm("Overwrite them anyway?")? {
+                bail!(crate::output::Exit::declined("nothing copied"));
+            }
+        }
     } else if dest.exists() && std::fs::read_dir(&dest)?.next().is_some() {
         bail!("{} exists and is not empty", dest.display());
     }
@@ -152,6 +199,8 @@ pub fn promote() -> Result<()> {
     info.role = Role::Primary;
     info.generation += 1;
     info.save(&ctx.stick.root)?;
+    // From now on this PC refuses to save to the old stick.
+    stick::remember_generation(&info);
     println!(
         "promoted — this is now the primary stick (generation {})",
         info.generation
@@ -161,6 +210,7 @@ pub fn promote() -> Result<()> {
 
 pub fn eject() -> Result<()> {
     let ctx = Ctx::open()?;
+    let mut left_unsaved = 0;
     let root = ctx.stick.root.clone();
     // 1. Offer to save what changed here.
     // Only when unlocked: the version info is encrypted, and asking for the
@@ -210,6 +260,7 @@ pub fn eject() -> Result<()> {
                         }
                     } else {
                         println!("  `{n}`: left unsaved");
+                        left_unsaved += 1;
                     }
                 }
             }
@@ -223,14 +274,14 @@ pub fn eject() -> Result<()> {
     let source = findmnt(&root, "SOURCE").unwrap_or_default();
     if std::env::var_os("BORGPORT_TEST_NO_UNMOUNT").is_some() {
         println!("locked and flushed (unmount skipped)");
-        return Ok(());
+        return eject_result(left_unsaved);
     }
     if mount == "/" {
         println!(
             "locked and flushed ({} is not on a removable medium — nothing to unmount)",
             root.display()
         );
-        return Ok(());
+        return eject_result(left_unsaved);
     }
     if let Ok(cwd) = std::env::current_dir() {
         if cwd.starts_with(&mount) {
@@ -260,7 +311,7 @@ pub fn eject() -> Result<()> {
         for s in steps {
             println!("  {s}");
         }
-        return Ok(());
+        return eject_result(left_unsaved);
     }
     println!("locked and flushed — unmounting {mount} …");
     // Replace this process (whose binary lives on the stick) by a host shell,
@@ -283,6 +334,16 @@ pub fn eject() -> Result<()> {
         .current_dir("/")
         .exec();
     bail!("could not run /bin/sh: {err}")
+}
+
+/// Exit 2 when projects were left with unsaved changes (for scripts).
+fn eject_result(left_unsaved: usize) -> Result<()> {
+    if left_unsaved > 0 {
+        bail!(crate::output::Exit::warnings(format!(
+            "{left_unsaved} project(s) left with unsaved changes"
+        )));
+    }
+    Ok(())
 }
 
 fn findmnt(path: &Path, col: &str) -> Option<String> {

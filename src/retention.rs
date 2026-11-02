@@ -2,7 +2,8 @@
 //!
 //! Regular versions: everything younger than `all_days`; then the newest per
 //! day within `daily_days`, per week within `weekly_weeks`, per month within
-//! `monthly_months`. Safety versions: the newest `safety_min`, plus any younger
+//! `monthly_months` (a machine's newest regular and newest parked version are
+//! always kept). Safety versions: the newest `safety_min`, plus any younger
 //! than `safety_days`. Protected versions (each machine's latest, every
 //! workspace base, undo targets) are never deleted.
 
@@ -39,8 +40,12 @@ pub fn to_delete(
         saves.sort_by_key(|v| std::cmp::Reverse((v.time, v.seq)));
         safety.sort_by_key(|v| std::cmp::Reverse((v.time, v.seq)));
 
-        if let Some(newest) = saves.iter().find(|v| v.kind == VersionKind::Save) {
-            keep_set.insert(newest.seq);
+        // A machine's newest regular version, and its newest parked one
+        // (often the only copy of work set aside by `get --save-first`).
+        for kind in [VersionKind::Save, VersionKind::Parked] {
+            if let Some(newest) = saves.iter().find(|v| v.kind == kind) {
+                keep_set.insert(newest.seq);
+            }
         }
         let mut days = HashSet::new();
         let mut weeks = HashSet::new();

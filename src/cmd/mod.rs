@@ -10,6 +10,8 @@ pub mod setup;
 pub mod stickcmd;
 
 use anyhow::{bail, Context, Result};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::borg::{Borg, Outcome};
@@ -121,8 +123,9 @@ pub fn evaluate(ctx: &Ctx, meta: &Meta, name: &str, verify: bool) -> Result<View
         warnings: Vec::new(),
         versions,
     };
-    if meta.journal(&ctx.machine)?.is_some() {
+    if let Some(j) = meta.journal(&ctx.machine)? {
         v.state = State::Incomplete;
+        v.base = j.base_before.and_then(|b| v.versions.get(b).cloned());
         return Ok(v);
     }
     let Some(path) = path else { return Ok(v) };
@@ -148,14 +151,22 @@ pub fn evaluate(ctx: &Ctx, meta: &Meta, name: &str, verify: bool) -> Result<View
             };
         }
         Some(b) => {
-            let bidx = meta.index(b.seq)?;
+            let bidx = meta.index(b.seq)?.without_excluded(&ex);
             let (changes, refs) = plan::local_changes(&bidx, &disk);
             let local = !changes.is_empty() || refs;
+            // newer: latest isn't already part of this folder's line.
+            // forked: latest doesn't build on this folder's version either
+            // (saved from an older one, or this folder sits on a safety /
+            // parked version) — getting it would undo saved work.
             let newer = v
                 .latest
                 .as_ref()
                 .is_some_and(|l| !v.versions.descends_from(b.seq, l.seq));
-            v.state = match (local, newer) {
+            let forked = newer
+                && v.latest
+                    .as_ref()
+                    .is_some_and(|l| !v.versions.descends_from(l.seq, b.seq));
+            v.state = match (local || forked, newer) {
                 (true, true) => State::Diverged,
                 (true, false) => State::ChangedHere,
                 (false, true) => State::NewerOnStick,
@@ -207,7 +218,13 @@ pub fn resolve<'a>(
     if let Some(id) = machines.by_label(spec) {
         return vs
             .latest_from(id)
-            .with_context(|| format!("PC `{spec}` has no versions of this project"));
+            .with_context(|| {
+                if vs.list.iter().any(|v| v.machine == id) {
+                    format!("PC `{spec}` has only safety/parked versions of this project — name one by number (see `borgport log --machine {spec}`)")
+                } else {
+                    format!("PC `{spec}` has no versions of this project")
+                }
+            });
     }
     bail!("unknown version `{spec}` — use #N, latest, or a PC name (see `borgport log`)")
 }
@@ -306,7 +323,7 @@ pub fn save_one(
     let disk = s.index;
     let base = ws.base.and_then(|b| versions.get(b).cloned());
     let bidx = match &base {
-        Some(b) => meta.index(b.seq)?,
+        Some(b) => meta.index(b.seq)?.without_excluded(&ex),
         None => Index::default(),
     };
     let (changes, ref_change) = plan::local_changes(&bidx, &disk);
@@ -328,7 +345,9 @@ pub fn save_one(
                 ws.base.unwrap_or(0)
             );
         }
-        if let Some(b) = &base {
+        // Only a regular version counts: a folder that sits on a safety or
+        // parked version (e.g. after undo) must be savable as such.
+        if let Some(b) = base.as_ref().filter(|b| b.kind == VersionKind::Save) {
             if changes.is_empty() && !ref_change {
                 return Ok(Saved::Unchanged(b.seq));
             }
@@ -389,6 +408,21 @@ pub fn save_one(
         tool: env!("CARGO_PKG_VERSION").into(),
     };
     let borg = open_borg(ctx, vault, name)?;
+    // An empty version list with archives in the repository means the meta
+    // data was lost: numbering from #1 again would mix up every PC's state.
+    if versions.list.is_empty() && !borg.archives_with_comments()?.is_empty() {
+        bail!(
+            "the version list of `{name}` is missing, but its repository has versions — \
+             run `borgport validate --repair` first"
+        );
+    }
+    let latest_before = versions.latest().cloned();
+    if o.kind == VersionKind::Save && meta.journal(&ctx.machine)?.is_some() {
+        bail!(
+            "a get of `{name}` was interrupted here — the folder is half updated. Finish it first:\n  \
+             borgport get {name} --resume   (or: borgport undo {name})"
+        );
+    }
     let pat_dir = crate::tmp::TmpDir::secret()?;
     let patterns = pat_dir.path().join("patterns");
     crate::fsutil::atomic_write(
@@ -416,15 +450,37 @@ pub fn save_one(
     // Make the index describe exactly what borg stored (skipped unreadable
     // files drop out; a size mismatch means the file changed mid-backup).
     let items = borg.items(&archive)?;
-    let stored: std::collections::HashMap<&[u8], u64> =
-        items.iter().map(|i| (i.path.as_bytes(), i.size)).collect();
+    let stored: std::collections::HashMap<&str, u64> =
+        items.iter().map(|i| (i.path.as_str(), i.size)).collect();
     let mut index = disk.clone();
     index
         .entries
-        .retain(|p, _| stored.contains_key(p.as_slice()));
+        .retain(|p, _| stored.contains_key(borg_name(p).as_str()));
     for (p, e) in index.entries.iter_mut() {
-        if e.kind == scan::Kind::File && stored.get(p.as_slice()) != Some(&e.size) {
+        if e.kind == scan::Kind::File && stored.get(borg_name(p).as_str()) != Some(&e.size) {
             e.hash = None;
+        }
+    }
+    // Files that changed while borg read them: the stored content may not
+    // match the scan, so forget their hash (and tell the user).
+    let mut moving = Vec::new();
+    for (p, e) in index.entries.iter_mut() {
+        if e.kind != scan::Kind::File {
+            continue;
+        }
+        let now = std::fs::symlink_metadata(path.join(std::ffi::OsStr::from_bytes(p)));
+        let same = now.is_ok_and(|m| {
+            m.len() == e.size && m.mtime() * 1_000_000_000 + m.mtime_nsec() == e.mtime
+        });
+        if !same {
+            // Unknown content: keep borg's size, mark the time unknown, so
+            // the stored state doesn't look like a local change elsewhere.
+            e.hash = None;
+            e.mtime = 0;
+            if let Some(sz) = stored.get(borg_name(p).as_str()) {
+                e.size = *sz;
+            }
+            moving.push(scan::show(p));
         }
     }
     version.files = index.files() as u64;
@@ -444,14 +500,31 @@ pub fn save_one(
         )?;
         meta.save_workspace_index(&ctx.machine, &index)?;
     }
+    if o.kind == VersionKind::Save {
+        if let Some(l) = latest_before.filter(|l| {
+            Some(l.seq) != ws.base && !ws.base.is_some_and(|b| versions.descends_from(b, l.seq))
+        }) {
+            println!(
+                "note: {} was the latest and is not part of #{seq} (this folder was based on {}).\n      \
+                 The stick now has two lines; other PCs will be asked before switching. Combine them by hand if needed.",
+                describe(&l, &ctx.machines),
+                ws.base.map(|b| format!("#{b}")).unwrap_or_else(|| "nothing".into())
+            );
+        }
+    }
+    let mut warnings = s.warnings;
+    if !moving.is_empty() {
+        let n = moving.len();
+        moving.truncate(5);
+        warnings.push(format!(
+            "{n} file(s) changed while saving ({}…) — save again when they are quiet",
+            moving.join(", ")
+        ));
+    }
     let warning = match outcome {
-        Outcome::Ok if s.warnings.is_empty() => None,
-        Outcome::Ok => Some(s.warnings.join("\n")),
-        Outcome::Warning(w) => Some(if w.is_empty() {
-            s.warnings.join("\n")
-        } else {
-            w
-        }),
+        Outcome::Ok if warnings.is_empty() => None,
+        Outcome::Ok => Some(warnings.join("\n")),
+        Outcome::Warning(w) => Some(if w.is_empty() { warnings.join("\n") } else { w }),
     };
     Ok(Saved::New { version, warning })
 }
@@ -479,6 +552,25 @@ pub fn save(
             .collect();
         if v.is_empty() {
             bail!("no active projects have a folder on this PC (see `borgport project list`)");
+        }
+        let archived: Vec<&String> = ctx
+            .projects
+            .projects
+            .iter()
+            .filter(|(_, p)| {
+                p.status == crate::config::Status::Archived && p.paths.contains_key(&ctx.machine)
+            })
+            .map(|(n, _)| n)
+            .collect();
+        if !archived.is_empty() {
+            println!(
+                "(not saving archived: {} — `borgport save <name>` saves one anyway)",
+                archived
+                    .iter()
+                    .map(|n| n.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
         v
     } else if names.is_empty() {
@@ -514,10 +606,7 @@ pub fn save(
                 );
                 if let Some(w) = warning {
                     warned += 1;
-                    eprintln!(
-                        "  warning — some files were skipped:\n    {}",
-                        w.replace('\n', "\n    ")
-                    );
+                    eprintln!("  warning:\n    {}", w.replace('\n', "\n    "));
                 }
             }
             Ok(Saved::Unchanged(seq)) => {
@@ -545,4 +634,42 @@ pub fn save(
         )));
     }
     Ok(())
+}
+
+/// A path as `borg list` prints it: bytes that aren't UTF-8 become `?`
+/// (borg's surrogate escapes, removed on output).
+fn borg_name(p: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in p.utf8_chunks() {
+        out.push_str(chunk.valid());
+        for _ in chunk.invalid() {
+            out.push('?');
+        }
+    }
+    out
+}
+
+/// `-- paths` as typed: relative to the current folder when that is inside
+/// the project (like every other tool), or absolute inside the project.
+/// Returns them relative to the project folder.
+pub fn project_paths(root: &Path, paths: &[String]) -> Result<Vec<String>> {
+    let cwd = std::env::current_dir().ok();
+    paths
+        .iter()
+        .map(|p| {
+            let path = Path::new(p);
+            let abs = if path.is_absolute() {
+                crate::fsutil::to_absolute(p)?
+            } else {
+                match cwd.as_ref().filter(|c| c.starts_with(root)) {
+                    Some(c) => crate::fsutil::to_absolute(&c.join(path).to_string_lossy())?,
+                    None => root.join(path),
+                }
+            };
+            let rel = abs.strip_prefix(root).map_err(|_| {
+                anyhow::anyhow!("{p} is outside the project folder {}", root.display())
+            })?;
+            Ok(rel.to_string_lossy().into_owned())
+        })
+        .collect()
 }

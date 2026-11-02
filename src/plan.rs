@@ -151,6 +151,31 @@ pub fn plan(
     p
 }
 
+/// Changes of the folder's line that `target` doesn't have: paths where
+/// `base` differs from the last version both lines share (`ancestor`; all
+/// of base when there is none) and `target` differs from `base`. Getting
+/// the target would undo exactly these. Local edits don't matter here —
+/// those are handled as conflicts.
+pub fn reverted(
+    base: &Index,
+    ancestor: Option<&Index>,
+    target: &Index,
+    only: &[RelPath],
+) -> Vec<RelPath> {
+    let empty = Index::default();
+    let a_idx = ancestor.unwrap_or(&empty);
+    let keys: BTreeSet<&RelPath> = base.entries.keys().chain(a_idx.entries.keys()).collect();
+    keys.into_iter()
+        .filter(|p| in_scope(p, only) && !git::is_noise(p))
+        .filter(|p| {
+            let (b, t) = (base.entries.get(*p), target.entries.get(*p));
+            let is_dir = b.or(t).is_some_and(|e| e.kind == Kind::Dir);
+            !is_dir && !same(b, t) && (ancestor.is_none() || !same(b, a_idx.entries.get(*p)))
+        })
+        .cloned()
+        .collect()
+}
+
 /// Local changes of `disk` relative to `base` (for status / save): paths
 /// whose content differs, excluding git noise, plus a ref-change flag.
 pub fn local_changes(base: &Index, disk: &Index) -> (Vec<RelPath>, bool) {

@@ -40,10 +40,16 @@ pub fn is_noise(rel: &[u8]) -> bool {
                 || inner == b"description"
                 || inner.starts_with(b"hooks/")
                 || inner == b"hooks"
-                || inner.starts_with(b"info/")
+                || (inner.starts_with(b"info/") && !is_generated_info(inner))
                 || inner == b"info")
         }
     }
+}
+
+/// `.git/info/refs` and `info/packs` are rewritten by `git gc` /
+/// update-server-info; `info/exclude` etc. are the user's.
+fn is_generated_info(inner: &[u8]) -> bool {
+    inner == b"info/refs" || inner == b"info/packs"
 }
 
 /// Incoming changes worth a warning: hooks and config run code / redirect

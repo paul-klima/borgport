@@ -231,6 +231,19 @@ pub struct Item {
     pub path: String,
     pub kind: char,
     pub size: u64,
+    /// Permission bits (from borg's `-rwxr-xr-x`).
+    pub mode: u32,
+    pub link: String,
+}
+
+/// `-rwxr-xr-x` → 0o755 (setuid/sticky bits are not tracked).
+fn mode_bits(s: &str) -> u32 {
+    s.chars()
+        .skip(1)
+        .take(9)
+        .enumerate()
+        .filter(|(_, c)| !matches!(c, '-' | 'S' | 'T'))
+        .fold(0, |m, (i, _)| m | (1 << (8 - i)))
 }
 
 impl Borg {
@@ -315,6 +328,10 @@ impl Borg {
             kind: String,
             #[serde(default)]
             size: u64,
+            #[serde(default)]
+            mode: String,
+            #[serde(default)]
+            linktarget: String,
         }
         let mut v = Vec::new();
         for line in out.stdout.split(|&b| b == b'\n') {
@@ -329,6 +346,8 @@ impl Borg {
                 path: j.path,
                 kind: j.kind.chars().next().unwrap_or('?'),
                 size: j.size,
+                mode: mode_bits(&j.mode),
+                link: j.linktarget,
             });
         }
         Ok(v)
@@ -414,5 +433,16 @@ impl Borg {
             &["umount".into(), at.display().to_string()],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn mode_strings() {
+        assert_eq!(super::mode_bits("-rwxr-xr-x"), 0o755);
+        assert_eq!(super::mode_bits("drwx------"), 0o700);
+        assert_eq!(super::mode_bits("-rw-r--r--"), 0o644);
+        assert_eq!(super::mode_bits("-rwsr-xr-T"), 0o754);
     }
 }

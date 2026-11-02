@@ -29,12 +29,25 @@ fn resolve(t: DiffTool) -> DiffTool {
 }
 
 pub fn view(tool: DiffTool, from: &Path, to: &Path) -> Result<()> {
-    let color = if std::io::stdout().is_terminal() {
+    let tty = std::io::stdout().is_terminal();
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let color = if tty && !no_color {
         "--color=always"
     } else {
         "--color=never"
     };
-    match resolve(tool) {
+    // Piped or NO_COLOR: plain text, whatever viewer is configured.
+    let tool = match resolve(tool) {
+        DiffTool::Meld | DiffTool::Delta if !tty || no_color => {
+            if crate::util::which("git") {
+                DiffTool::Git
+            } else {
+                DiffTool::Builtin
+            }
+        }
+        t => t,
+    };
+    match tool {
         DiffTool::Meld => {
             Command::new("meld")
                 .arg(from)

@@ -60,7 +60,9 @@ impl Entry {
                 self.size == other.size
                     && match (self.hash, other.hash) {
                         (Some(a), Some(b)) => a == b,
-                        _ => self.mtime == other.mtime,
+                        // mtime 0 = unknown (an index rebuilt by `validate
+                        // --repair` from borg's list): size is all we have.
+                        _ => self.mtime == other.mtime || self.mtime == 0 || other.mtime == 0,
                     }
             }
             _ => true,
@@ -79,6 +81,27 @@ pub struct Index {
 }
 
 impl Index {
+    /// Drop entries that the current excludes match (themselves or via a
+    /// parent folder) — for indexes of versions saved before a pattern was
+    /// added, so newly excluded paths are neither "changes" nor touched.
+    pub fn without_excluded(mut self, ex: &Excludes) -> Index {
+        self.entries.retain(|p, _| {
+            let mut end = 0;
+            loop {
+                let next = p[end..].iter().position(|&c| c == b'/').map(|i| end + i);
+                let prefix = &p[..next.unwrap_or(p.len())];
+                if ex.matches(prefix) {
+                    return false;
+                }
+                match next {
+                    Some(i) => end = i + 1,
+                    None => return true,
+                }
+            }
+        });
+        self
+    }
+
     pub fn files(&self) -> usize {
         self.entries
             .values()
@@ -217,7 +240,9 @@ fn walk(
         } else if ft.is_file() {
             Kind::File
         } else {
-            Kind::Other
+            // FIFOs, sockets, devices: never transferred by `get`, so they
+            // aren't tracked either (else they'd look deleted on other PCs).
+            continue;
         };
         let mut e = Entry {
             size: if kind == Kind::File { md.len() } else { 0 },
@@ -320,8 +345,7 @@ mod tests {
         .unwrap();
         let s = scan(r, &ex(&["**/node_modules"]), None, false).unwrap();
         let keys: Vec<String> = s.index.entries.keys().map(|k| show(k)).collect();
-        assert_eq!(keys, ["a.txt", "dangling", "fifo", "ln", "sub"]);
-        assert_eq!(s.index.entries[&b"fifo".to_vec()].kind, Kind::Other);
+        assert_eq!(keys, ["a.txt", "dangling", "ln", "sub"]);
         assert_eq!(
             s.index.entries[&b"a.txt".to_vec()].hash,
             Some(*blake3::hash(b"hello").as_bytes())

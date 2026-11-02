@@ -161,6 +161,25 @@ pub fn to_absolute(input: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
+/// `p` with symlinks resolved in its longest existing prefix (the rest may
+/// not exist yet), so "inside the project?" checks can't be fooled.
+pub fn resolve_existing(p: &Path) -> PathBuf {
+    let mut head = p.to_path_buf();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&head) {
+            return tail.iter().rev().fold(real, |acc: PathBuf, c| acc.join(c));
+        }
+        match (head.file_name().map(|n| n.to_owned()), head.parent()) {
+            (Some(n), Some(parent)) => {
+                tail.push(n);
+                head = parent.to_path_buf();
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
 /// Refuse paths that must never be a project folder or a restore target:
 /// `/`, the home directory itself, system directories, and the stick (or
 /// anything containing it). This is the guard that stops a restore from

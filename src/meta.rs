@@ -88,6 +88,24 @@ impl Versions {
             .filter(|v| v.kind == VersionKind::Save && v.machine == machine)
             .max_by_key(|v| v.seq)
     }
+    /// The newest version both `a` and `b` build on (their common ancestor).
+    pub fn common_ancestor(&self, a: u32, b: u32) -> Option<u32> {
+        let mut of_b = std::collections::HashSet::new();
+        let mut cur = Some(b);
+        while let Some(s) = cur.filter(|s| of_b.insert(*s)) {
+            cur = self.get(s).and_then(|v| v.parent);
+        }
+        let mut cur = Some(a);
+        let mut seen = std::collections::HashSet::new();
+        while let Some(s) = cur.filter(|s| seen.insert(*s)) {
+            if of_b.contains(&s) {
+                return Some(s);
+            }
+            cur = self.get(s).and_then(|v| v.parent);
+        }
+        None
+    }
+
     /// Is `ancestor` on the parent chain of `seq` (or equal)?
     pub fn descends_from(&self, seq: u32, ancestor: u32) -> bool {
         let mut cur = Some(seq);
@@ -112,6 +130,22 @@ pub struct Undo {
     pub base_before: Option<u32>,
     pub safety: Option<u32>,
     pub target: u32,
+    /// Running `undo` now goes forward again (redo of the get).
+    #[serde(default)]
+    pub redo: bool,
+    /// The get only fetched some paths: undo restores the safety version,
+    /// there is no redo.
+    #[serde(default)]
+    pub partial: bool,
+    /// For a partial get: the paths it fetched.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// How the original get ran (its starting version, and whether local
+    /// content was replaced), so a redo repeats it exactly.
+    #[serde(default)]
+    pub redo_base: Option<u32>,
+    #[serde(default)]
+    pub redo_overwrite: bool,
 }
 
 /// A machine's workspace record for one project (small; the folder's scan

@@ -90,6 +90,7 @@ fn run(command: Option<Command>) -> anyhow::Result<()> {
                 resume,
                 dry_run,
                 exact: false,
+                undoing: false,
             },
         ),
         Command::Undo { project } => cmd::get::undo(project),

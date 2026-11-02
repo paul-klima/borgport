@@ -55,7 +55,14 @@ pub fn status(project: Option<String>, verify: bool, json_out: bool) -> Result<(
     }
     header(&ctx);
     if views.is_empty() {
-        println!("\nNo projects yet. Inside a project folder run:  borgport project add");
+        if ctx.projects.projects.is_empty() {
+            println!("\nNo projects yet. Inside a project folder run:  borgport project add");
+        } else {
+            println!(
+                "\nAll {} project(s) are archived — `borgport project list`, `borgport project unarchive <name>`",
+                ctx.projects.projects.len()
+            );
+        }
         return Ok(());
     }
     let w = views.iter().map(|v| v.name.len()).max().unwrap_or(7).max(7);
@@ -83,8 +90,9 @@ pub fn status(project: Option<String>, verify: bool, json_out: bool) -> Result<(
             })
             .unwrap_or_else(|| "–".into());
         let mut state = v.state.label().to_string();
-        if matches!(v.state, State::ChangedHere | State::Diverged) {
-            state = format!("{state} ({})", v.changes.len() + usize::from(v.ref_change));
+        let n = v.changes.len() + usize::from(v.ref_change);
+        if matches!(v.state, State::ChangedHere | State::Diverged) && n > 0 {
+            state = format!("{state} ({n})");
         }
         println!(
             "  {}  {} {:<22} {}",
@@ -131,6 +139,12 @@ fn header(ctx: &Ctx) {
     if ctx.stick.info.role == crate::config::Role::Replica {
         println!("{}", crate::style::yellow("⚠ this is a read-only replica"));
     }
+    if ctx.stick.seen_generation > ctx.stick.info.generation {
+        println!(
+            "{}",
+            crate::style::red("⚠ this stick was replaced by a promoted copy — it is read-only now; refresh it with `stick clone` from the new primary")
+        );
+    }
     if used_pct >= 80 {
         println!(
             "{}",
@@ -173,6 +187,14 @@ fn detail(ctx: &Ctx, v: &View, name: &str) -> Result<()> {
     }
     if let Some(l) = &v.latest {
         println!("  latest:       {}", describe(l, &ctx.machines));
+        if let Some(b) = &v.base {
+            if !v.versions.descends_from(l.seq, b.seq) && !v.versions.descends_from(b.seq, l.seq) {
+                println!(
+                    "  note:         #{} doesn't build on #{} — `get` will ask before switching (see `borgport log {name}`)",
+                    l.seq, b.seq
+                );
+            }
+        }
     }
     if !v.changes.is_empty() || v.ref_change {
         println!("  local changes ({}):", v.changes.len());
@@ -300,7 +322,11 @@ pub fn log(
             tags.push(crate::style::green(&format!("← {}", who.join(", "))));
         }
         if let Some(p) = v.parent.filter(|p| Some(*p) != prev) {
-            tags.push(format!("based on #{p}"));
+            if vs.get(p).is_some() {
+                tags.push(format!("based on #{p}"));
+            } else {
+                tags.push(format!("based on #{p} (deleted)"));
+            }
         }
         let kind = match v.kind.tag() {
             "" => String::new(),
@@ -371,7 +397,7 @@ pub fn diff(
     let load = |s: &Side| -> Result<Index> {
         match s {
             Side::Here(p) => Ok(scan::scan(p, &ex, cache.as_ref(), false)?.index),
-            Side::Version(v) => meta.index(v.seq),
+            Side::Version(v) => Ok(meta.index(v.seq)?.without_excluded(&ex)),
         }
     };
     let (ia, ib) = (load(&a)?, load(&b)?);
@@ -391,6 +417,10 @@ pub fn diff(
     };
     println!("{} → {}", title(&a), title(&b));
     let here_new = matches!(b, Side::Here(_));
+    let paths = match ctx.path_here(&name) {
+        Some(root) if !paths.is_empty() => super::project_paths(&root, &paths)?,
+        _ => paths,
+    };
     let only: Vec<RelPath> = paths
         .iter()
         .map(|p| p.trim_end_matches('/').as_bytes().to_vec())
@@ -456,12 +486,37 @@ pub fn diff(
         return Ok(());
     }
     let summary = format!("{add} added · {chg} changed · {del} removed");
-    if here_new {
-        println!("{summary} in this folder{hidden}");
+    let name_of = |s: &Side| match s {
+        Side::Here(_) => "this folder".to_string(),
+        Side::Version(v) => format!("#{}", v.seq),
+    };
+    println!("{summary} ({} → {}){hidden}", name_of(&a), name_of(&b));
+    // Say where the differences come from when the folder itself is
+    // unchanged since its version (they are then all on the stick side).
+    let here_side = if here_new {
+        Some(&a)
     } else if matches!(a, Side::Here(_)) {
-        println!("{summary} from this folder to that version{hidden}");
+        Some(&b)
     } else {
-        println!("{summary}{hidden}");
+        None
+    };
+    if let Some(Side::Version(other)) = here_side {
+        let base = meta
+            .workspace(&ctx.machine)
+            .ok()
+            .flatten()
+            .and_then(|w| w.base);
+        if let Some(bs) = base.filter(|b| *b != other.seq) {
+            let bidx = meta.index(bs)?.without_excluded(&ex);
+            let here_idx = if here_new { &ib } else { &ia };
+            let (local, refs) = crate::plan::local_changes(&bidx, here_idx);
+            if local.is_empty() && !refs {
+                println!(
+                    "(this folder is unchanged since #{bs} — the differences are between #{bs} and #{})",
+                    other.seq
+                );
+            }
+        }
     }
     if content && !changed_files.is_empty() {
         show_content(&ctx, &vault, &name, &a, &b, &changed_files)?;

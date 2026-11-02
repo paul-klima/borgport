@@ -70,6 +70,8 @@ pub fn add(name: Option<String>, path: Option<String>) -> Result<()> {
         Some(p) => fsutil::to_absolute(&p)?,
         None => std::env::current_dir().context("reading current directory")?,
     };
+    // Resolve symlinks, so one folder can't become two projects.
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
     fsutil::check_workspace_path(&path, &ctx.stick.root)?;
     if !path.is_dir() {
         bail!("{} is not an existing folder", path.display());
@@ -88,7 +90,13 @@ pub fn add(name: Option<String>, path: Option<String>) -> Result<()> {
     }
     let _lock = ctx.stick.lock()?;
     ctx.reload_projects()?;
-    if ctx.projects.projects.contains_key(&name) {
+    if let Some(existing) = ctx.projects.projects.get(&name) {
+        if existing.paths.get(&ctx.machine) == Some(&path) {
+            bail!(
+                "{} already is the project `{name}` — `borgport save` saves it",
+                path.display()
+            );
+        }
         bail!("project `{name}` already exists — on another PC? fetch it: borgport get {name} --path {}", path.display());
     }
     check_overlap(&ctx, &path, None)?;
@@ -160,6 +168,7 @@ fn move_(project: String, new_path: String) -> Result<()> {
     let mut ctx = Ctx::open()?;
     ctx.stick.require_primary()?;
     let path = fsutil::to_absolute(&new_path)?;
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
     fsutil::check_workspace_path(&path, &ctx.stick.root)?;
     let _lock = ctx.stick.lock()?;
     ctx.reload_projects()?;

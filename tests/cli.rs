@@ -113,6 +113,41 @@ fn write(p: &Path, s: &str) {
 fn read(p: &Path) -> String {
     fs::read_to_string(p).unwrap()
 }
+/// Everything about a folder that must survive a save → get round trip:
+/// relative path → kind, mode, and content / link target.
+fn tree(root: &Path) -> std::collections::BTreeMap<String, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut m = std::collections::BTreeMap::new();
+    fn walk(root: &Path, dir: &Path, m: &mut std::collections::BTreeMap<String, String>) {
+        let mut entries: Vec<_> = fs::read_dir(dir).unwrap().flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let p = e.path();
+            let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+            let md = fs::symlink_metadata(&p).unwrap();
+            let mode = md.permissions().mode() & 0o777;
+            let v = if md.file_type().is_symlink() {
+                format!("link -> {}", fs::read_link(&p).unwrap().display())
+            } else if md.is_dir() {
+                format!("dir {mode:o}")
+            } else if md.is_file() {
+                format!(
+                    "file {mode:o} {}",
+                    String::from_utf8_lossy(&fs::read(&p).unwrap())
+                )
+            } else {
+                "other".into()
+            };
+            m.insert(rel, v);
+            if md.is_dir() {
+                walk(root, &p, m);
+            }
+        }
+    }
+    walk(root, root, &mut m);
+    m
+}
+
 fn out(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
@@ -526,7 +561,10 @@ fn diff_reads_like_git_and_takes_versions_in_the_folder() {
     c.current_dir(&a);
     let d = out(&c.output().unwrap());
     assert!(d.contains("+ NEW.md") && d.contains("- README.md"), "{d}");
-    assert!(d.contains("1 added") && d.contains("in this folder"), "{d}");
+    assert!(
+        d.contains("1 added") && d.contains("(#1 → this folder)"),
+        "{d}"
+    );
     // inside the folder, `diff #1` means version #1 of this project
     let mut c = s.cmd("A", &["diff", "#1"], Some(PW));
     c.current_dir(&a);
@@ -596,7 +634,11 @@ fn undo_explains_itself() {
     s.with_project();
     let o = s.on("A", &["undo", "webapp"]);
     assert!(!o.status.success());
-    assert!(err(&o).contains("takes back a `get`"), "{}", err(&o));
+    assert!(
+        err(&o).contains("takes back the most recent `get`"),
+        "{}",
+        err(&o)
+    );
 }
 
 #[test]
@@ -625,7 +667,7 @@ fn cleanup_dry_run_and_drop_respect_protection() {
     // #1 can go, after typing the name
     let o = s.with_stdin("A", &["drop", "webapp", "#1"], "webapp\n");
     assert!(o.status.success(), "{}", err(&o));
-    assert!(!s.ok("A", &["log", "webapp"]).contains("#1 "));
+    assert!(!s.ok("A", &["log", "webapp"]).contains("  #1 "));
     // wrong token: declined
     let o = s.with_stdin("A", &["project", "delete", "webapp"], "nope\n");
     assert_eq!(o.status.code(), Some(3));
@@ -760,4 +802,469 @@ fn man_and_completion() {
         .output()
         .unwrap();
     assert!(out(&o).contains("borgport"));
+}
+
+// --- whole workflows (found by exploratory testing) ----------------------
+
+/// A and B both at #1, B gets the folder; helper for the multi-PC flows.
+fn two_pcs(s: &Stick) -> (PathBuf, PathBuf) {
+    let a = s.with_project();
+    let b = s.path("b/webapp");
+    s.ok("B", &["get", "webapp", "--path", b.to_str().unwrap()]);
+    (a, b)
+}
+
+fn tree_without_excluded(p: &Path) -> std::collections::BTreeMap<String, String> {
+    tree(p)
+        .into_iter()
+        .filter(|(k, _)| !k.starts_with("node_modules"))
+        .collect()
+}
+
+#[test]
+fn saving_an_old_line_never_silently_reverts_the_other_pc() {
+    let s = Stick::new();
+    let (a, b) = two_pcs(&s);
+    write(&a.join("src/main.rs"), "A's work");
+    s.ok("A", &["save", "webapp"]); // #2
+    write(&b.join("b.txt"), "B's work");
+    let o = s.ok("B", &["save", "webapp"]); // #3, based on #1
+    assert!(o.contains("two lines"), "{o}");
+    // A is not simply "behind": latest doesn't build on A's #2
+    let st = s.ok("A", &["status", "webapp"]);
+    assert!(
+        st.contains("diverged") && st.contains("doesn't build on"),
+        "{st}"
+    );
+    let o = s.on("A", &["get", "webapp"]);
+    assert_eq!(o.status.code(), Some(3), "{}", out(&o));
+    assert!(
+        out(&o).contains("would undo") && out(&o).contains("src/main.rs"),
+        "{}",
+        out(&o)
+    );
+    assert_eq!(read(&a.join("src/main.rs")), "A's work");
+    // explicit choice switches, and undo comes back
+    s.ok("A", &["get", "webapp", "--overwrite"]);
+    assert_eq!(read(&a.join("src/main.rs")), "v1");
+    assert!(a.join("b.txt").exists());
+    s.ok("A", &["undo", "webapp"]);
+    assert_eq!(read(&a.join("src/main.rs")), "A's work");
+}
+
+#[test]
+fn undo_and_redo_are_exact_mirrors() {
+    let s = Stick::new();
+    let (a, b) = two_pcs(&s);
+    write(&a.join("src/main.rs"), "v2");
+    s.ok("A", &["save", "webapp"]);
+    write(&b.join("src/main.rs"), "mine");
+    write(&b.join("extra.txt"), "local only");
+    let before = tree_without_excluded(&b);
+    s.ok("B", &["get", "webapp", "--overwrite"]);
+    let after_get = tree_without_excluded(&b);
+    assert!(b.join("extra.txt").exists(), "local-only file kept by get");
+    s.ok("B", &["undo", "webapp"]);
+    assert_eq!(tree_without_excluded(&b), before);
+    // the restored work sits on a safety version: a plain get must ask again
+    assert!(s.ok("B", &["status", "webapp"]).contains("diverged"));
+    assert_eq!(s.on("B", &["get", "webapp"]).status.code(), Some(3));
+    let o = s.ok("B", &["undo", "webapp"]);
+    assert!(o.contains("redone"), "{o}");
+    assert_eq!(
+        tree_without_excluded(&b),
+        after_get,
+        "redo = the original get"
+    );
+    // ... and work restored by undo can be saved as a real version
+    s.ok("B", &["undo", "webapp"]);
+    let o = s.ok("B", &["save", "webapp"]);
+    assert!(o.contains("saved `webapp` as #"), "{o}");
+}
+
+#[test]
+fn partial_get_can_be_undone() {
+    let s = Stick::new();
+    let (a, b) = two_pcs(&s);
+    write(&a.join("src/main.rs"), "v2");
+    write(&a.join("README.md"), "readme v2");
+    s.ok("A", &["save", "webapp"]);
+    write(&b.join("src/main.rs"), "my edit");
+    s.ok("B", &["get", "webapp", "--overwrite", "--", "src/main.rs"]);
+    assert_eq!(read(&b.join("src/main.rs")), "v2");
+    assert_eq!(read(&b.join("README.md")), "readme", "not fetched");
+    s.ok("B", &["undo", "webapp"]);
+    assert_eq!(read(&b.join("src/main.rs")), "my edit");
+    assert_eq!(read(&b.join("README.md")), "readme");
+}
+
+#[test]
+fn type_changes_between_versions() {
+    use std::os::unix::fs::symlink;
+    let s = Stick::new();
+    let a = s.path("a/types");
+    write(&a.join("d/inner"), "in d");
+    write(&a.join("x"), "file x");
+    fs::create_dir_all(a.join("s")).unwrap();
+    write(&a.join("s/k"), "k");
+    symlink("x", a.join("l")).unwrap();
+    s.ok("A", &["project", "add", "types", a.to_str().unwrap()]);
+    s.ok("A", &["save", "types"]);
+    let v1 = tree(&a);
+    let b = s.path("b/types");
+    s.ok("B", &["get", "types", "--path", b.to_str().unwrap()]);
+    // swap kinds: dir→file, file→dir, dir→symlink, symlink→dir
+    fs::remove_dir_all(a.join("d")).unwrap();
+    write(&a.join("d"), "now a file");
+    fs::remove_file(a.join("x")).unwrap();
+    write(&a.join("x/child"), "now a dir");
+    fs::remove_dir_all(a.join("s")).unwrap();
+    symlink("d", a.join("s")).unwrap();
+    fs::remove_file(a.join("l")).unwrap();
+    write(&a.join("l/f"), "l is a dir");
+    s.ok("A", &["save", "types"]);
+    let v2 = tree(&a);
+    s.ok("B", &["get", "types"]);
+    assert_eq!(tree(&b), v2);
+    assert!(s.ok("B", &["status", "types"]).contains("up to date"));
+    s.ok("B", &["undo", "types"]);
+    assert_eq!(tree(&b), v1);
+    s.ok("B", &["undo", "types"]);
+    assert_eq!(tree(&b), v2);
+}
+
+#[test]
+fn hostile_file_names_round_trip() {
+    use std::os::unix::ffi::OsStrExt;
+    let s = Stick::new();
+    let a = s.path("a/names");
+    for n in [
+        &b"new\nline"[..],
+        b"carriage\rreturn",
+        b"caf\xe9.txt",
+        b"-dash",
+        b"sp ace #1 [x]*?",
+    ] {
+        fs::create_dir_all(&a).unwrap();
+        fs::write(a.join(std::ffi::OsStr::from_bytes(n)), n).unwrap();
+    }
+    s.ok("A", &["project", "add", "names", a.to_str().unwrap()]);
+    s.ok("A", &["save", "names"]);
+    assert!(s.ok("A", &["save", "names"]).contains("nothing changed"));
+    let b = s.path("b/names");
+    s.ok("B", &["get", "names", "--path", b.to_str().unwrap()]);
+    assert_eq!(tree(&b), tree(&a));
+    assert!(s.ok("B", &["status", "names"]).contains("up to date"));
+    // and an update that touches them works too (only those are written)
+    fs::write(a.join(std::ffi::OsStr::from_bytes(b"new\nline")), "v2").unwrap();
+    s.ok("A", &["save", "names"]);
+    s.ok("B", &["get", "names"]);
+    assert_eq!(tree(&b), tree(&a));
+}
+
+#[test]
+fn interrupted_get_then_refused_undo_keeps_the_journal() {
+    let s = Stick::new();
+    let a = s.path("a/many");
+    for i in 0..4 {
+        write(&a.join(format!("f{i}")), "v1");
+    }
+    s.ok("A", &["project", "add", "many", a.to_str().unwrap()]);
+    s.ok("A", &["save", "many"]);
+    let b = s.path("b/many");
+    s.ok("B", &["get", "many", "--path", b.to_str().unwrap()]);
+    for i in 0..4 {
+        write(&a.join(format!("f{i}")), "v2");
+    }
+    s.ok("A", &["save", "many"]);
+    let mut c = s.cmd("B", &["get", "many"], Some(PW));
+    c.env("BORGPORT_TEST_FAIL_AFTER", "1");
+    assert_eq!(c.output().unwrap().status.code(), Some(99));
+    write(&b.join("f3"), "local");
+    let o = s.on("B", &["undo", "many"]);
+    assert_eq!(o.status.code(), Some(3), "{}", out(&o));
+    assert!(s.ok("B", &["status", "many"]).contains("get interrupted"));
+    // the advice works as printed
+    let o = s.ok("B", &["get", "many", "--resume", "--save-first"]);
+    assert!(o.contains("parked"), "{o}");
+    for i in 0..4 {
+        assert_eq!(read(&b.join(format!("f{i}"))), "v2");
+    }
+    assert!(s.ok("B", &["status", "many"]).contains("up to date"));
+}
+
+#[test]
+fn first_get_into_an_existing_folder() {
+    let s = Stick::new();
+    s.with_project();
+    let b = s.path("b/webapp");
+    write(&b.join("src/main.rs"), "B's own copy");
+    write(&b.join("notes.txt"), "B only");
+    write(&b.join("node_modules/x.js"), "deps");
+    let before = tree(&b);
+    let o = s.on("B", &["get", "webapp", "--path", b.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(3));
+    assert!(
+        out(&o).contains("--path"),
+        "advice repeats --path: {}",
+        out(&o)
+    );
+    s.ok(
+        "B",
+        &[
+            "get",
+            "webapp",
+            "--path",
+            b.to_str().unwrap(),
+            "--overwrite",
+        ],
+    );
+    assert_eq!(read(&b.join("src/main.rs")), "v1");
+    assert!(b.join("notes.txt").exists() && b.join("node_modules/x.js").exists());
+    s.ok("B", &["undo", "webapp"]);
+    assert_eq!(tree(&b), before);
+}
+
+#[test]
+fn switching_folder_does_not_orphan_unsaved_work() {
+    let s = Stick::new();
+    let (_a, b) = two_pcs(&s);
+    write(&b.join("src/main.rs"), "unsaved");
+    let other = s.path("b/elsewhere");
+    let o = s.on("B", &["get", "webapp", "--path", other.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(3));
+    assert!(err(&o).contains("unsaved"), "{}", err(&o));
+    assert!(!other.exists());
+}
+
+#[test]
+fn save_first_still_applies_deletions_from_the_other_pc() {
+    let s = Stick::new();
+    let (a, b) = two_pcs(&s);
+    fs::remove_file(a.join("README.md")).unwrap();
+    write(&a.join("src/main.rs"), "v2");
+    s.ok("A", &["save", "webapp"]);
+    write(&b.join("src/main.rs"), "mine");
+    write(&b.join("mine.txt"), "new here");
+    s.ok("B", &["get", "webapp", "--save-first"]);
+    assert!(!b.join("README.md").exists(), "deleted on A");
+    assert!(b.join("mine.txt").exists(), "local-only file kept");
+    assert_eq!(read(&b.join("src/main.rs")), "v2");
+    let log = s.ok("B", &["log", "webapp"]);
+    assert!(log.contains("(parked)"), "{log}");
+}
+
+#[test]
+fn excludes_added_later_dont_make_other_pcs_diverged() {
+    let s = Stick::new();
+    let (a, b) = two_pcs(&s);
+    s.ok("A", &["project", "exclude", "add", "webapp", "README.md"]);
+    write(&a.join("src/main.rs"), "v2");
+    s.ok("A", &["save", "webapp"]);
+    let st = s.ok("B", &["status", "webapp"]);
+    assert!(st.contains("newer on stick"), "{st}");
+    s.ok("B", &["get", "webapp"]);
+    assert_eq!(
+        read(&b.join("README.md")),
+        "readme",
+        "excluded: never touched"
+    );
+}
+
+#[test]
+fn dry_runs_change_nothing() {
+    let s = Stick::new();
+    let (a, b) = two_pcs(&s);
+    write(&a.join("src/main.rs"), "v2");
+    s.ok("A", &["save", "webapp"]);
+    write(&b.join("src/main.rs"), "mine");
+    write(&b.join("extra"), "x");
+    let snap = || (tree(&s.root), tree(&b), tree(&a));
+    let before = snap();
+    for args in [
+        &["save", "webapp", "--dry-run"][..],
+        &["get", "webapp", "--dry-run"],
+        &[
+            "get",
+            "webapp",
+            "--dry-run",
+            "--overwrite",
+            "--delete-extra",
+        ],
+        &["get", "webapp", "--dry-run", "--save-first"],
+        &["cleanup", "--dry-run"],
+    ] {
+        let o = s.on("B", args);
+        assert!(o.status.code() != Some(1), "{args:?}: {}", err(&o));
+        assert!(snap() == before, "{args:?} changed something");
+    }
+}
+
+#[test]
+fn lost_version_list_is_not_restarted_from_one() {
+    let s = Stick::new();
+    let a = s.with_project();
+    fs::remove_file(s.root.join("meta/webapp/versions.age")).unwrap();
+    write(&a.join("src/main.rs"), "v2");
+    let o = s.on("A", &["save", "webapp"]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("validate --repair"), "{}", err(&o));
+    s.ok("A", &["validate", "--repair"]);
+    let o = s.ok("A", &["save", "webapp"]);
+    assert!(o.contains("as #2"), "{o}");
+}
+
+#[test]
+fn repaired_indexes_dont_invent_changes() {
+    let s = Stick::new();
+    let a = s.with_project();
+    fs::remove_dir_all(s.root.join("meta/webapp/index")).unwrap();
+    assert_eq!(s.on("A", &["validate"]).status.code(), Some(2));
+    s.ok("A", &["validate", "--repair"]);
+    assert!(s.ok("A", &["validate"]).contains("consistent"));
+    let d = s.ok("A", &["diff", "webapp"]);
+    assert!(d.contains("no differences"), "{d}");
+    let _ = a;
+}
+
+#[test]
+fn old_stick_refuses_writes_after_a_promote() {
+    let s = Stick::new();
+    s.with_project();
+    let copy = s.path("copy");
+    s.ok("A", &["stick", "clone", copy.to_str().unwrap()]);
+    let mut c = s.cmd("A", &["stick", "promote"], Some(PW));
+    c.env("BORGPORT_ROOT", copy.join("borgport"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+    let o = s.on("A", &["save", "webapp", "--force"]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("was replaced"), "{}", err(&o));
+}
+
+#[test]
+fn cleanup_keeps_each_pcs_newest_parked_version() {
+    let s = Stick::new();
+    let (a, b) = two_pcs(&s);
+    for k in [
+        "--all-days",
+        "--daily-days",
+        "--weekly-weeks",
+        "--monthly-months",
+    ] {
+        s.ok("A", &["project", "keep", "webapp", k, "0"]);
+    }
+    write(&a.join("src/main.rs"), "v2");
+    s.ok("A", &["save", "webapp"]);
+    write(&b.join("src/main.rs"), "set aside");
+    s.ok("B", &["get", "webapp", "--save-first"]);
+    let o = s.ok("A", &["cleanup", "--dry-run"]);
+    assert!(!o.contains("parked"), "{o}");
+}
+
+#[test]
+fn paths_after_dashes_are_relative_to_the_current_folder() {
+    let s = Stick::new();
+    let a = s.with_project();
+    write(&a.join("src/main.rs"), "broken");
+    let mut c = s.cmd(
+        "A",
+        &["get", "#1", "--overwrite", "--", "main.rs"],
+        Some(PW),
+    );
+    c.current_dir(a.join("src"));
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(read(&a.join("src/main.rs")), "v1");
+}
+
+#[test]
+fn redo_after_save_first_repeats_the_original_get() {
+    let s = Stick::new();
+    let (a, b) = two_pcs(&s);
+    fs::remove_file(a.join("README.md")).unwrap();
+    s.ok("A", &["save", "webapp"]);
+    write(&b.join("README.md"), "edited here, deleted on A");
+    write(&b.join("new_b.txt"), "only here");
+    let o = s.ok("B", &["get", "webapp", "--save-first"]);
+    assert!(
+        o.contains("now replaced or deleted") && o.contains("README.md"),
+        "{o}"
+    );
+    let after_get = tree_without_excluded(&b);
+    s.ok("B", &["undo", "webapp"]);
+    assert_eq!(read(&b.join("README.md")), "edited here, deleted on A");
+    s.ok("B", &["undo", "webapp"]);
+    assert_eq!(tree_without_excluded(&b), after_get);
+}
+
+#[test]
+fn refused_undo_gives_advice_that_works() {
+    let s = Stick::new();
+    let (a, b) = two_pcs(&s);
+    write(&a.join("src/main.rs"), "v2");
+    s.ok("A", &["save", "webapp"]);
+    write(&b.join("src/main.rs"), "mine");
+    s.ok("B", &["get", "webapp", "--overwrite"]); // safety #3
+    write(&b.join("src/main.rs"), "edited after the get");
+    let o = s.on("B", &["undo", "webapp"]);
+    assert_eq!(o.status.code(), Some(3));
+    let advice = out(&o);
+    let cmd = advice
+        .lines()
+        .find(|l| l.trim_start().starts_with("borgport get"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let args: Vec<&str> = cmd.split_whitespace().skip(1).collect();
+    s.ok("B", &args);
+    assert_eq!(
+        read(&b.join("src/main.rs")),
+        "mine",
+        "back to before the get"
+    );
+}
+
+#[test]
+fn three_pcs_save_first_still_warns_about_the_other_line() {
+    let s = Stick::new();
+    let (a, b) = two_pcs(&s); // A, B at #1
+    write(&a.join("src/main.rs"), "A's line");
+    s.ok("A", &["save", "webapp"]); // #2
+    let c = s.path("c/webapp");
+    s.ok("C", &["get", "webapp", "--path", c.to_str().unwrap()]); // C at #2
+    write(&b.join("b.txt"), "B");
+    s.ok("B", &["save", "webapp"]); // #3 from #1
+    write(&c.join("README.md"), "C edits");
+    let o = s.on("C", &["get", "webapp", "--save-first"]);
+    assert_eq!(o.status.code(), Some(3), "{}", out(&o));
+    assert!(
+        out(&o).contains("would undo") && out(&o).contains("src/main.rs"),
+        "{}",
+        out(&o)
+    );
+    assert!(
+        !out(&o).contains("README.md\n    b.txt"),
+        "only #2's own changes listed"
+    );
+    assert_eq!(read(&c.join("src/main.rs")), "A's line");
+}
+
+#[test]
+fn save_refused_while_a_get_is_interrupted() {
+    let s = Stick::new();
+    let (a, _b) = two_pcs(&s);
+    write(&a.join("src/main.rs"), "v2");
+    write(&a.join("README.md"), "r2");
+    s.ok("A", &["save", "webapp"]);
+    let mut c = s.cmd("B", &["get", "webapp"], Some(PW));
+    c.env("BORGPORT_TEST_FAIL_AFTER", "1");
+    assert_eq!(c.output().unwrap().status.code(), Some(99));
+    let o = s.on("B", &["save", "webapp"]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("--resume"), "{}", err(&o));
 }
