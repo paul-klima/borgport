@@ -164,11 +164,16 @@ fn ask_folder(ctx: &Ctx, name: &str) -> Result<PathBuf> {
             suggestion.display()
         );
     }
-    let a = util::prompt_line(&format!(
-        "`{name}` is new on this PC. Folder for it [{}]: ",
-        suggestion.display()
-    ))?
-    .context("aborted")?;
+    // Pre-filled and editable; ~ keeps it short. TAB completes folders.
+    let home = std::env::var("HOME").unwrap_or_default();
+    let shown = match suggestion.strip_prefix(&home) {
+        Ok(rest) if !home.is_empty() => format!("~/{}", rest.display()),
+        _ => suggestion.display().to_string(),
+    };
+    println!(
+        "`{name}` is new on this PC. Where should its folder be? (TAB completes, Enter accepts)"
+    );
+    let a = crate::lineedit::read_path("Folder: ", &shown)?.context("aborted")?;
     if a.is_empty() {
         Ok(suggestion)
     } else {

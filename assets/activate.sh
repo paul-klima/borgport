@@ -132,7 +132,7 @@ _bp_on() { # $1 = stick folder, $2 = eager | lazy (completion)
     elif [ -n "${BASH_VERSION:-}" ]; then
         if [ "$2" = eager ]; then
             source <(COMPLETE=bash "$BORGPORT_ROOT/borgport") 2>/dev/null
-            complete -o nospace -o bashdefault -F _clap_complete_borgport borgport bp 2>/dev/null
+            complete -o nospace -o bashdefault -F _bp_complete_bash borgport bp 2>/dev/null
         else
             complete -o nospace -o bashdefault -F _bp_lazy_bash borgport bp
         fi
@@ -147,8 +147,27 @@ _bp_lazy_zsh() {
 }
 _bp_lazy_bash() {
     source <(COMPLETE=bash "$BORGPORT_ROOT/borgport") 2>/dev/null
-    complete -o nospace -o bashdefault -F _clap_complete_borgport borgport bp
-    _clap_complete_borgport "$@"
+    complete -o nospace -o bashdefault -F _bp_complete_bash borgport bp
+    _bp_complete_bash "$@"
+}
+
+# bash: clap's completer inserts candidates verbatim, so a folder like
+# "Juni 2026/" would become two words. Unquote what was typed, quote what
+# comes back (like bash's own file completion; ~/ stays expandable).
+_bp_complete_bash() {
+    local cur="$2" quoted=
+    case "$cur" in \"* | \'*) quoted=1 cur="${cur:1}" ;; esac
+    cur="${cur//\\/}"
+    _clap_complete_borgport "$1" "$cur" "$3"
+    [ -n "$quoted" ] && return 0
+    local i v sp tilde
+    for i in "${!COMPREPLY[@]}"; do
+        v="${COMPREPLY[i]}" sp= tilde=
+        [[ $v == *" " ]] && v="${v% }" sp=" "
+        [[ $v == "~/"* ]] && v="${v#\~/}" tilde="~/"
+        printf -v v '%q' "$v"
+        COMPREPLY[i]="$tilde$v$sp"
+    done
 }
 
 _bp_off() {

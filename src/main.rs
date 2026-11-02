@@ -9,6 +9,7 @@ mod config;
 mod diff;
 mod fsutil;
 mod git;
+mod lineedit;
 mod manpage;
 mod meta;
 mod output;
