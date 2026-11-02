@@ -79,6 +79,9 @@ Offer to save changed projects, lock, then unmount and close the stick
 borgport\-stick(1)
 Second copy of the stick (another stick or a folder on a PC/NAS)
 .TP
+borgport\-shell(1)
+Make `bp` appear by itself in new shells when your stick is plugged in
+.TP
 borgport\-completion(1)
 Print a shell completion script
 .TP
@@ -506,6 +509,27 @@ Target: a mounted second stick or a folder (e.g. on a NAS)
 .B borgport stick promote
 .br
 Make this copy the primary stick (after the original was lost)
+.SS "borgport shell"
+.B borgport shell <COMMAND>
+.br
+Make `bp` appear by itself in new shells when your stick is plugged in
+.SS "borgport shell install"
+.B borgport shell install
+.br
+Set up this PC once: afterwards every new shell picks up the stick by itself —
+`bp` on PATH, tab completion and the prompt indicator appear when the stick is
+plugged in and go away when it is removed or ejected.
+.PP
+What it does: copies activate.sh to ~/.config/borgport/, registers this stick
+there, and adds one marked line to ~/.zshrc and/or ~/.bashrc. Only registered
+sticks that belong to you are recognised; nothing from the stick runs on its
+own (its binary runs when you type `bp` or press TAB).
+.PP
+Undo: borgport shell uninstall
+.SS "borgport shell uninstall"
+.B borgport shell uninstall
+.br
+Remove what `shell install` added on this PC
 .SS "borgport completion"
 .B borgport completion <SHELL>
 .br

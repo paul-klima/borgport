@@ -7,6 +7,7 @@ pub mod maint;
 pub mod project;
 pub mod session;
 pub mod setup;
+pub mod shellcmd;
 pub mod stickcmd;
 
 use anyhow::{bail, Context, Result};

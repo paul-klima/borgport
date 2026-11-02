@@ -61,8 +61,8 @@ Just type **`borgport`** for this overview, on any PC.
    /media/$USER/BORGSTICK/borgport/borgport project add
    borgport save -m "first"
    ```
-   Optional: `source /media/$USER/BORGSTICK/borgport/activate.sh` (see
-   [Shell integration](#shell-integration)). You can also always run the
+   Recommended: `borgport shell install` once per PC, so `bp` appears
+   whenever the stick is plugged in (see [Shell integration](#shell-integration)). You can also always run the
    binary on the stick directly.
 
 ## Daily use
@@ -147,14 +147,30 @@ the project can be left out everywhere: `borgport get #3`, `borgport browse #3`.
 
 ## Shell integration
 
-`source <stick>/borgport/activate.sh` (bash or zsh) does three things for the
-current shell:
+**Recommended, once per PC:**
 
-- puts `borgport` and `bp` on PATH,
-- enables **tab completion** for both (commands, options, project and PC names),
-- shows the stick in your **prompt**: `bp unlocked` (green) · `bp locked`
-  (yellow) · `bp: stick gone` (red). The check is a file test, so it costs
-  nothing per prompt.
+```bash
+/media/$USER/BORGSTICK/borgport/borgport shell install
+```
+
+From then on every new shell picks up the stick by itself: plug it in and
+`bp`/`borgport` are there (with tab completion and the prompt indicator);
+eject or unplug it and they're gone again. It adds one marked line to
+`~/.zshrc`/`~/.bashrc` and keeps its files in `~/.config/borgport/`. Only
+sticks registered with `shell install` on this PC and owned by you are
+recognised, and nothing from the stick runs on its own — the stick's binary
+only runs when you type `bp` or press TAB. `borgport shell uninstall` removes
+it all.
+
+**Just this shell:** `source <stick>/borgport/activate.sh`. It switches itself
+off when the stick goes away.
+
+While active:
+
+- `borgport` and `bp` are on PATH,
+- **tab completion** for both (commands, options, project and PC names, folders),
+- the **prompt** shows `bp unlocked` (green) or `bp locked` (yellow). The
+  check is a file test, so it costs nothing per prompt.
 
 | your prompt | what happens |
 |---|---|
@@ -164,8 +180,9 @@ current shell:
 | starship | `BORGPORT_PROMPT=manual` + a `[custom.borgport]` module (snippet in `activate.sh`) |
 | nothing | `BORGPORT_PROMPT=0` |
 
-Texts: `BORGPORT_PROMPT_UNLOCKED`, `…_LOCKED`, `…_GONE`. `borgport_deactivate`
-undoes everything. `borgport man` opens the full manual.
+Texts: `BORGPORT_PROMPT_UNLOCKED`, `…_LOCKED`. Extra places to look for
+sticks: `BORGPORT_SEARCH="/srv/*/borgport"`. `borgport_deactivate` switches it
+off in the current shell. `borgport man` opens the full manual.
 
 **Terminals.** borgport only uses basic ANSI colours and `\r` progress lines,
 which work in every terminal (kitty, ghostty, GNOME Terminal, Konsole, xterm,

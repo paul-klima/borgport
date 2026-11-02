@@ -619,7 +619,7 @@ fn terminal_info() {
         if activated {
             "activate.sh loaded (completion + prompt)"
         } else {
-            "activate.sh not loaded — `source <stick>/borgport/activate.sh` for completion + prompt"
+            "activate.sh not loaded — `borgport shell install` (once per PC) or `source <stick>/borgport/activate.sh`"
         }
     );
     let utf8 = ["LC_ALL", "LC_CTYPE", "LANG"]

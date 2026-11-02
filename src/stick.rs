@@ -109,6 +109,7 @@ impl Stick {
             }
         }
         let seen_generation = remember_generation(&info);
+        crate::cmd::shellcmd::refresh_installed();
         Ok(Stick {
             root,
             info,

@@ -23,7 +23,7 @@ mod util;
 mod vault;
 
 use clap::{CommandFactory, Parser};
-use cli::{Cli, Command, StickCmd};
+use cli::{Cli, Command, ShellCmd, StickCmd};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -131,6 +131,8 @@ fn run(command: Option<Command>) -> anyhow::Result<()> {
         Command::Eject => cmd::stickcmd::eject(),
         Command::Stick(StickCmd::Clone { dir }) => cmd::stickcmd::clone(dir),
         Command::Stick(StickCmd::Promote) => cmd::stickcmd::promote(),
+        Command::Shell(ShellCmd::Install) => cmd::shellcmd::install(),
+        Command::Shell(ShellCmd::Uninstall) => cmd::shellcmd::uninstall(),
         Command::Completion { shell } => {
             let mut c = Cli::command();
             clap_complete::generate(shell, &mut c, "borgport", &mut std::io::stdout());

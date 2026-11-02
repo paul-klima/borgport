@@ -192,7 +192,7 @@ pub fn setup(dir: Option<String>, unencrypted_ok: bool) -> Result<()> {
          \n  cd ~/code/myproject && {0}/borgport project add     # track a folder\
          \n  borgport save -m \"first\"                             # save a version\
          \n  borgport                                             # overview, on any PC\
-         \n\nTip: `source {0}/activate.sh` puts borgport on PATH (with tab completion).",
+         \n\nTip: `{0}/borgport shell install` (once per PC) makes `bp` appear by itself whenever the stick is plugged in.",
         root.display(),
         ctx.label()
     );

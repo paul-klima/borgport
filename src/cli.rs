@@ -292,6 +292,10 @@ copy is deleted afterwards. Nothing ever lands on this PC's disk.
     #[command(subcommand)]
     Stick(StickCmd),
 
+    /// Make `bp` appear by itself in new shells when your stick is plugged in.
+    #[command(subcommand)]
+    Shell(ShellCmd),
+
     /// Print a shell completion script.
     Completion { shell: Shell },
     /// Show the manual (prints roff when not on a terminal).
@@ -438,6 +442,26 @@ pub enum MachineCmd {
         #[arg(add = ArgValueCandidates::new(machine_candidates))]
         label: String,
     },
+}
+
+#[derive(Subcommand)]
+pub enum ShellCmd {
+    /// Set up this PC: bp, completion and the prompt appear whenever one of
+    /// your sticks is plugged in (adds one line to ~/.zshrc / ~/.bashrc).
+    #[command(long_about = "\
+Set up this PC once: afterwards every new shell picks up the stick by itself —
+`bp` on PATH, tab completion and the prompt indicator appear when the stick is
+plugged in and go away when it is removed or ejected.
+
+What it does: copies activate.sh to ~/.config/borgport/, registers this stick
+there, and adds one marked line to ~/.zshrc and/or ~/.bashrc. Only registered
+sticks that belong to you are recognised; nothing from the stick runs on its
+own (its binary runs when you type `bp` or press TAB).
+
+Undo: borgport shell uninstall")]
+    Install,
+    /// Remove what `shell install` added on this PC.
+    Uninstall,
 }
 
 #[derive(Subcommand)]

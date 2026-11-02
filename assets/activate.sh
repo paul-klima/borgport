@@ -1,28 +1,39 @@
-# borgport activation (optional) — source this file, don't execute it:
+# borgport shell integration (optional) — source this file, don't execute it.
 #
-#     source /media/you/STICK/borgport/activate.sh
+# Two ways to use it (bash or zsh):
 #
-# borgport works without it (just run <stick>/borgport/borgport). Sourcing it
-# for this shell (bash or zsh):
-#   - puts `borgport` and `bp` on PATH,
-#   - enables tab completion for both (commands, project and PC names),
-#   - shows the stick in your prompt: "bp unlocked" / "bp locked" /
-#     "bp: stick gone" — checked on every prompt without starting a program.
+#   source /media/you/STICK/borgport/activate.sh
+#       for this shell only.
+#
+#   borgport shell install      (once per PC — recommended)
+#       copies this file to ~/.config/borgport/ and sources it from your
+#       ~/.zshrc / ~/.bashrc. Then `bp` appears by itself when one of YOUR
+#       sticks is plugged in, and disappears when it is removed. Nothing
+#       from the stick runs on its own: only sticks registered on this PC
+#       and owned by you are recognised, and the stick's binary only runs
+#       when you type `bp` or press TAB. Undo: borgport shell uninstall
+#
+# While active:
+#   - `borgport` and `bp` are on PATH, with tab completion for both,
+#   - the prompt shows "bp unlocked" (green) / "bp locked" (yellow),
+#   - when the stick goes away (eject, unplugged) all of it is removed
+#     again by itself.
 #
 # Prompt integration:
 #   powerlevel10k   a `borgport` segment is added to the left prompt
 #                   (or place it yourself in POWERLEVEL9K_*_PROMPT_ELEMENTS)
 #   anything else   a prefix in front of your prompt, like a Python venv
-#   oh-my-zsh theme / own PROMPT: BORGPORT_PROMPT=manual, then put
-#                   $(borgport_prompt_info) where you want it
+#   own placement   BORGPORT_PROMPT=manual, then $(borgport_prompt_info)
+#                   wherever you want it in PROMPT / PS1
 #   starship        BORGPORT_PROMPT=manual and add to starship.toml:
 #                     [custom.borgport]
 #                     when = 'test -n "$BORGPORT_ROOT"'
 #                     command = 'test -S "$BORGPORT_AGENT_SOCK" && echo unlocked || echo locked'
 #                     format = '[bp $output]($style) '
 #   none            BORGPORT_PROMPT=0
-# Texts: BORGPORT_PROMPT_UNLOCKED, BORGPORT_PROMPT_LOCKED, BORGPORT_PROMPT_GONE.
-# Undo all of it in this shell: borgport_deactivate
+# Texts: BORGPORT_PROMPT_UNLOCKED, BORGPORT_PROMPT_LOCKED.
+# Extra places to look for sticks (auto mode): BORGPORT_SEARCH="/srv/*/borgport".
+# Remove everything from this shell: borgport_deactivate
 
 _bp_executed=0
 if [ -n "${BASH_VERSION:-}" ]; then
@@ -45,89 +56,171 @@ else
     echo "borgport: activate.sh supports bash and zsh; without it, run <stick>/borgport/borgport directly." >&2
     return 1 2>/dev/null || exit 1
 fi
-BORGPORT_ROOT="$(cd "$(dirname "$_bp_src")" >/dev/null 2>&1 && pwd -P)"
-export BORGPORT_ROOT
-export BORGPORT_ACTIVE=1
+_bp_here="$(cd "$(dirname "$_bp_src")" >/dev/null 2>&1 && pwd -P)"
 unset _bp_src
+# On the stick (next to stick.toml): activate that stick now.
+# Anywhere else (~/.config/borgport): auto mode, look for registered sticks.
+if [ -f "$_bp_here/stick.toml" ]; then _bp_auto=0; else _bp_auto=1; fi
+_bp_known="${HOME}/.config/borgport/sticks"
 
-case ":$PATH:" in
-    *":$BORGPORT_ROOT:"*) ;;
-    *) export PATH="$BORGPORT_ROOT:$BORGPORT_ROOT/bin:$PATH" ;;
-esac
+# --- helpers -----------------------------------------------------------
 
-# --- completion (borgport and bp) -----------------------------------------
-if [ -n "${ZSH_VERSION:-}" ]; then
-    # oh-my-zsh & co. already ran compinit; only do it in a bare zsh.
-    if ! (( $+functions[compdef] )); then
-        autoload -Uz compinit && compinit -C >/dev/null 2>&1
-    fi
-    source <(COMPLETE=zsh "$BORGPORT_ROOT/borgport") 2>/dev/null
-    compdef _clap_dynamic_completer_borgport bp 2>/dev/null
-elif [ -n "${BASH_VERSION:-}" ]; then
-    source <(COMPLETE=bash "$BORGPORT_ROOT/borgport") 2>/dev/null
-    complete -o nospace -o bashdefault -o nosort -F _clap_complete_borgport bp 2>/dev/null ||
-        complete -o nospace -o bashdefault -F _clap_complete_borgport bp
-fi
+# _bp_sid ← set_id of the stick at $1 (no subshell: runs at prompt time)
+_bp_read_sid() {
+    _bp_sid=
+    local l
+    while IFS= read -r l; do
+        case "$l" in
+            'set_id = "'*) _bp_sid="${l#set_id = \"}"; _bp_sid="${_bp_sid%\"}" ;;
+        esac
+    done < "$1/stick.toml"
+}
 
-# --- prompt ----------------------------------------------------------------
-# The session agent listens on a socket that exists exactly while the stick
-# is unlocked, so a file test is enough (no process start per prompt).
-_bp_set_id="$(sed -n 's/^set_id *= *"\(.*\)"$/\1/p' "$BORGPORT_ROOT/stick.toml" 2>/dev/null)"
-if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
-    export BORGPORT_AGENT_SOCK="$XDG_RUNTIME_DIR/borgport/agent-$_bp_set_id.sock"
-else
-    export BORGPORT_AGENT_SOCK="/dev/shm/borgport-$(id -u)/agent-$_bp_set_id.sock"
-fi
-unset _bp_set_id
+_bp_is_known() {
+    [ -f "$_bp_known" ] || return 1
+    local l
+    while IFS= read -r l; do
+        [ "$l" = "$1" ] && return 0
+    done < "$_bp_known"
+    return 1
+}
 
-# Sets _bp_state to unlocked | locked | gone.
-_bp_state_now() {
-    if [ ! -f "$BORGPORT_ROOT/stick.toml" ]; then
-        _bp_state=gone
-    elif [ -S "$BORGPORT_AGENT_SOCK" ]; then
-        _bp_state=unlocked
+# _bp_found ← first registered stick found in the usual mount places.
+_bp_find() {
+    # zsh: no error for unmatched globs; split + glob $BORGPORT_SEARCH
+    [ -n "${ZSH_VERSION:-}" ] && setopt local_options null_glob glob_subst sh_word_split
+    local d
+    for d in /run/media/"$USER"/*/borgport /media/"$USER"/*/borgport /media/*/borgport \
+        /mnt/*/borgport ${BORGPORT_SEARCH:-}; do
+        [ -f "$d/stick.toml" ] && [ -O "$d/stick.toml" ] || continue
+        _bp_read_sid "$d"
+        if _bp_is_known "$_bp_sid"; then
+            _bp_found="$d"
+            return 0
+        fi
+    done
+    return 1
+}
+
+_bp_on() { # $1 = stick folder, $2 = eager | lazy (completion)
+    BORGPORT_ROOT="$1"
+    export BORGPORT_ROOT BORGPORT_ACTIVE=1
+    case ":$PATH:" in
+        *":$BORGPORT_ROOT:"*) ;;
+        *) export PATH="$BORGPORT_ROOT:$BORGPORT_ROOT/bin:$PATH" ;;
+    esac
+    _bp_read_sid "$BORGPORT_ROOT"
+    # The session agent's socket exists exactly while the stick is unlocked.
+    if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
+        export BORGPORT_AGENT_SOCK="$XDG_RUNTIME_DIR/borgport/agent-$_bp_sid.sock"
     else
-        _bp_state=locked
+        export BORGPORT_AGENT_SOCK="/dev/shm/borgport-$(id -u)/agent-$_bp_sid.sock"
+    fi
+    if [ -n "${ZSH_VERSION:-}" ]; then
+        # oh-my-zsh & co. already ran compinit; only do it in a bare zsh.
+        if ! (( $+functions[compdef] )); then
+            autoload -Uz compinit && compinit -C >/dev/null 2>&1
+        fi
+        if [ "$2" = eager ]; then
+            source <(COMPLETE=zsh "$BORGPORT_ROOT/borgport") 2>/dev/null
+            compdef _clap_dynamic_completer_borgport borgport bp 2>/dev/null
+        else
+            compdef _bp_lazy_zsh borgport bp 2>/dev/null
+        fi
+    elif [ -n "${BASH_VERSION:-}" ]; then
+        if [ "$2" = eager ]; then
+            source <(COMPLETE=bash "$BORGPORT_ROOT/borgport") 2>/dev/null
+            complete -o nospace -o bashdefault -F _clap_complete_borgport borgport bp 2>/dev/null
+        else
+            complete -o nospace -o bashdefault -F _bp_lazy_bash borgport bp
+        fi
     fi
 }
 
-# Sets _bp_txt (no subshell: this runs on every prompt).
+# Auto mode: the stick's completer is loaded on the first TAB only.
+_bp_lazy_zsh() {
+    source <(COMPLETE=zsh "$BORGPORT_ROOT/borgport") 2>/dev/null
+    compdef _clap_dynamic_completer_borgport borgport bp 2>/dev/null
+    _clap_dynamic_completer_borgport "$@"
+}
+_bp_lazy_bash() {
+    source <(COMPLETE=bash "$BORGPORT_ROOT/borgport") 2>/dev/null
+    complete -o nospace -o bashdefault -F _clap_complete_borgport borgport bp
+    _clap_complete_borgport "$@"
+}
+
+_bp_off() {
+    if [ -n "${BORGPORT_ROOT:-}" ]; then
+        PATH=":$PATH:"
+        PATH="${PATH//:$BORGPORT_ROOT:/:}"
+        PATH="${PATH//:$BORGPORT_ROOT\/bin:/:}"
+        PATH="${PATH#:}"
+        PATH="${PATH%:}"
+        export PATH
+    fi
+    if [ -n "${ZSH_VERSION:-}" ]; then
+        compdef -d borgport bp 2>/dev/null
+    else
+        complete -r borgport bp 2>/dev/null
+    fi
+    unset BORGPORT_ROOT BORGPORT_ACTIVE BORGPORT_AGENT_SOCK
+}
+
+# Every prompt: notice a removed stick (eject / unplugged) or, in auto
+# mode, a newly plugged one. File tests only — no programs are started.
+_bp_tick() {
+    if [ -n "${BORGPORT_ROOT:-}" ] && [ ! -f "$BORGPORT_ROOT/stick.toml" ]; then
+        _bp_off
+        echo "borgport: stick removed — bp is gone from this shell"
+    fi
+    if [ "$_bp_auto" = 1 ] && [ -z "${BORGPORT_ROOT:-}" ] && _bp_find; then
+        _bp_on "$_bp_found" lazy
+        echo "borgport: stick found at $BORGPORT_ROOT — bp is ready"
+    fi
+}
+
+# _bp_state / _bp_txt for the prompt (empty when not active).
 _bp_text() {
-    case "$_bp_state" in
-        unlocked) _bp_txt="${BORGPORT_PROMPT_UNLOCKED:-bp unlocked}" ;;
-        locked) _bp_txt="${BORGPORT_PROMPT_LOCKED:-bp locked}" ;;
-        *) _bp_txt="${BORGPORT_PROMPT_GONE:-bp: stick gone}" ;;
-    esac
+    _bp_txt=
+    _bp_state=
+    [ -n "${BORGPORT_ROOT:-}" ] || return 0
+    if [ -S "$BORGPORT_AGENT_SOCK" ]; then
+        _bp_state=unlocked
+        _bp_txt="${BORGPORT_PROMPT_UNLOCKED:-bp unlocked}"
+    else
+        _bp_state=locked
+        _bp_txt="${BORGPORT_PROMPT_LOCKED:-bp locked}"
+    fi
 }
 
 # For themes and own prompts: PROMPT='$(borgport_prompt_info) …'
 borgport_prompt_info() {
-    _bp_state_now
     _bp_text
     printf '%s' "$_bp_txt"
 }
 
 if [ -n "${ZSH_VERSION:-}" ]; then
-    # powerlevel10k segment (used automatically when p10k is loaded).
+    # powerlevel10k segment (prints nothing while no stick is active).
     prompt_borgport() {
-        _bp_state_now
         _bp_text
         case "$_bp_state" in
             unlocked) p10k segment -f 2 -t "$_bp_txt" ;;
             locked) p10k segment -f 3 -t "$_bp_txt" ;;
-            *) p10k segment -f 1 -t "$_bp_txt" ;;
         esac
     }
-    _bp_zsh_precmd() {
-        _bp_state_now
-        local c
-        case "$_bp_state" in unlocked) c=green ;; locked) c=yellow ;; *) c=red ;; esac
+    _bp_zsh_prefix() {
+        PROMPT="${PROMPT#"${_bp_prefix:-}"}"
+        _bp_prefix=
         _bp_text
-        local seg="%F{$c}${_bp_txt//\%/%%}%f "
-        PROMPT="${PROMPT#"$_bp_prefix"}"
-        _bp_prefix="$seg"
-        PROMPT="$seg$PROMPT"
+        [ -n "$_bp_state" ] || return 0
+        local c=yellow
+        [ "$_bp_state" = unlocked ] && c=green
+        _bp_prefix="%F{$c}${_bp_txt//\%/%%}%f "
+        PROMPT="$_bp_prefix$PROMPT"
     }
+    autoload -Uz add-zsh-hook
+    # Detection first (before the theme draws), the prefix last.
+    precmd_functions=(_bp_tick ${precmd_functions:#_bp_tick})
     case "${BORGPORT_PROMPT:-auto}" in
         0 | manual) ;;
         *)
@@ -139,24 +232,25 @@ if [ -n "${ZSH_VERSION:-}" ]; then
                 fi
                 p10k reload 2>/dev/null
             else
-                autoload -Uz add-zsh-hook
-                add-zsh-hook precmd _bp_zsh_precmd
+                add-zsh-hook precmd _bp_zsh_prefix
             fi
             ;;
     esac
 elif [ -n "${BASH_VERSION:-}" ]; then
     _bp_bash_prompt() {
-        _bp_state_now
-        local c
-        case "$_bp_state" in unlocked) c=32 ;; locked) c=33 ;; *) c=31 ;; esac
+        _bp_tick
+        PS1="${PS1#"${_bp_prefix:-}"}"
+        _bp_prefix=
+        case "${BORGPORT_PROMPT:-auto}" in 0 | manual) return 0 ;; esac
         _bp_text
-        local seg="\[\e[${c}m\]${_bp_txt}\[\e[0m\] "
-        PS1="${PS1#"$_bp_prefix"}"
-        _bp_prefix="$seg"
-        PS1="$seg$PS1"
+        [ -n "$_bp_state" ] || return 0
+        local c=33
+        [ "$_bp_state" = unlocked ] && c=32
+        _bp_prefix="\[\e[${c}m\]${_bp_txt}\[\e[0m\] "
+        PS1="$_bp_prefix$PS1"
     }
-    case "${BORGPORT_PROMPT:-auto}" in
-        0 | manual) ;;
+    case ";${PROMPT_COMMAND[*]:-};" in
+        *";_bp_bash_prompt;"*) ;;
         *)
             if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
                 PROMPT_COMMAND+=(_bp_bash_prompt)
@@ -168,29 +262,31 @@ elif [ -n "${BASH_VERSION:-}" ]; then
 fi
 
 borgport_deactivate() {
-    PATH=":$PATH:"
-    PATH="${PATH//:$BORGPORT_ROOT:/:}"
-    PATH="${PATH//:$BORGPORT_ROOT\/bin:/:}"
-    PATH="${PATH#:}"
-    PATH="${PATH%:}"
-    export PATH
+    _bp_off
     if [ -n "${ZSH_VERSION:-}" ]; then
-        add-zsh-hook -d precmd _bp_zsh_precmd 2>/dev/null
+        add-zsh-hook -d precmd _bp_tick 2>/dev/null
+        add-zsh-hook -d precmd _bp_zsh_prefix 2>/dev/null
         PROMPT="${PROMPT#"${_bp_prefix:-}"}"
         if [ -n "${_bp_added_p10k:-}" ]; then
             POWERLEVEL9K_LEFT_PROMPT_ELEMENTS=(${POWERLEVEL9K_LEFT_PROMPT_ELEMENTS:#borgport})
             p10k reload 2>/dev/null
         fi
-        compdef -d borgport bp 2>/dev/null
     else
         PROMPT_COMMAND="${PROMPT_COMMAND//;_bp_bash_prompt/}"
         PROMPT_COMMAND="${PROMPT_COMMAND//_bp_bash_prompt/}"
         PS1="${PS1#"${_bp_prefix:-}"}"
-        complete -r borgport bp 2>/dev/null
     fi
-    unset BORGPORT_ROOT BORGPORT_ACTIVE BORGPORT_AGENT_SOCK _bp_prefix _bp_state _bp_txt _bp_added_p10k
-    unset -f _bp_state_now _bp_text borgport_prompt_info prompt_borgport _bp_zsh_precmd \
-        _bp_bash_prompt borgport_deactivate 2>/dev/null
+    [ "$_bp_auto" = 1 ] && echo "borgport: off for this shell (new shells pick up the stick again; stop that: borgport shell uninstall)"
+    unset _bp_prefix _bp_state _bp_txt _bp_added_p10k _bp_found _bp_sid _bp_here _bp_auto _bp_known
+    unset -f _bp_read_sid _bp_is_known _bp_find _bp_on _bp_off _bp_tick _bp_text _bp_lazy_zsh \
+        _bp_lazy_bash prompt_borgport _bp_zsh_prefix _bp_bash_prompt borgport_deactivate 2>/dev/null
+    # keep $(borgport_prompt_info) in a custom PROMPT working
+    borgport_prompt_info() { :; }
 }
 
-echo "borgport ready ($BORGPORT_ROOT) — run \`borgport\` (or \`bp\`) for an overview"
+if [ "$_bp_auto" = 0 ]; then
+    _bp_on "$_bp_here" eager
+    echo "borgport ready ($BORGPORT_ROOT) — run \`bp\` for an overview (it switches off by itself when the stick is removed)"
+fi
+# Auto mode: nothing is printed while the rc file loads (powerlevel10k's
+# instant prompt would complain); the first prompt picks up the stick.

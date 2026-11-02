@@ -1268,3 +1268,41 @@ fn save_refused_while_a_get_is_interrupted() {
     assert!(!o.status.success());
     assert!(err(&o).contains("--resume"), "{}", err(&o));
 }
+
+#[test]
+fn shell_install_adds_one_line_and_uninstall_removes_it() {
+    let s = Stick::new();
+    let rc = s.path(".bashrc");
+    fs::write(&rc, "PS1='$ '\n").unwrap();
+    let mut c = s.cmd("A", &["shell", "install"], None);
+    c.env("SHELL", "/bin/bash");
+    assert!(c.output().unwrap().status.success());
+    s.raw("A", &["shell", "install"], None); // twice: still one block
+    let text = read(&rc);
+    assert_eq!(text.matches("# >>> borgport").count(), 1, "{text}");
+    let cfg = s.path(".config/borgport");
+    assert!(cfg.join("activate.sh").is_file());
+    assert!(read(&s.root.join("stick.toml")).contains(read(&cfg.join("sticks")).trim()));
+    // the installed copy is in auto mode and finds the stick
+    let o = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "source {}; _bp_tick; echo root=$BORGPORT_ROOT",
+            cfg.join("activate.sh").display()
+        ))
+        .env("HOME", s.dir.path())
+        .env("BORGPORT_SEARCH", &s.root)
+        .output()
+        .unwrap();
+    assert!(
+        out(&o).contains(&format!("root={}", s.root.display())),
+        "{}{}",
+        out(&o),
+        err(&o)
+    );
+    let mut c = s.cmd("A", &["shell", "uninstall"], None);
+    c.env("SHELL", "/bin/bash");
+    assert!(c.output().unwrap().status.success());
+    assert_eq!(read(&rc), "PS1='$ '\n");
+    assert!(!cfg.join("activate.sh").exists());
+}
