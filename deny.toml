@@ -6,6 +6,7 @@
 # here with a reason, e.g. { id = "RUSTSEC-0000-0000", reason = "..." }.
 ignore = [
     { id = "RUSTSEC-2026-0374", reason = "basic-toml (unmaintained) is only used at build time by a proc-macro inside age; no runtime code." },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 via age/x25519-dalek: only the AVX-512 backend is affected, which 4.x enables only on nightly; borgport builds on stable and x25519 (x-only) is unaffected. Remove when age moves to curve25519-dalek >= 5.0.1." },
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint via age's P-256/HPKE; borgport never uses P-256 (scrypt + X25519 only). Remove when age updates." },
 ]
 
