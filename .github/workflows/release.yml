@@ -6,9 +6,13 @@ on:
 
 permissions:
   contents: write
+  # build provenance attestations (Sigstore, verifiable with `gh attestation verify`)
+  id-token: write
+  attestations: write
 
 env:
   CARGO_TERM_COLOR: always
+  BIN: borgport
 
 jobs:
   release:
@@ -39,7 +43,20 @@ jobs:
           mkdir assets-out
           mv "borgport-$v-x86_64.tgz" assets-out/
           cp target/x86_64-unknown-linux-musl/release/borgport "assets-out/borgport-$v-x86_64-linux-musl"
-          cd assets-out && sha256sum * > SHA256SUMS
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-cyclonedx
+      - name: SBOM (CycloneDX)
+        run: |
+          cargo cyclonedx --format json
+          f="$(find . -maxdepth 1 -name '*.cdx.json' | head -n1)"
+          mv "$f" "assets-out/$BIN-${{ steps.v.outputs.version }}.cdx.json"
+      - name: Build provenance attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "assets-out/*"
+      - name: Checksums
+        run: cd assets-out && sha256sum * > SHA256SUMS
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
