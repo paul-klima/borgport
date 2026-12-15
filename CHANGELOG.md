@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- age 0.13 and toml 1.2; all other dependencies and GitHub Actions updated.
+  The meta store keeps its classic X25519 keys (deprecated by age 0.13 in
+  favour of post-quantum keys) so existing sticks keep working; moving new
+  sticks to post-quantum keys needs a migration and is still open.
+
+### Security
+- age 0.13 pulls in curve25519-dalek 5.1, which fixes RUSTSEC-2026-0620. No
+  advisory waivers are left.
+
 ## [0.4.3] - 2026-12-15
 
 ### Security
