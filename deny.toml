@@ -25,8 +25,8 @@ allow = [
 confidence-threshold = 0.8
 
 [licenses.private]
-# borgport itself is an unpublished application (publish = false), not a
-# library — skip its own license check.
+# borgport itself is an application (publish = false), not a library —
+# skip its own license check.
 ignore = true
 
 [bans]

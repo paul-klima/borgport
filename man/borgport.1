@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH borgport 1  "borgport 0.4.0" 
+.TH borgport 1  "borgport 0.4.1" 
 .SH NAME
 borgport \- Portable USB\-stick backup manager wrapping BorgBackup
 .SH SYNOPSIS
@@ -102,7 +102,7 @@ Everyday use:
 Versions: #12 (number), 12, latest, or a PC name (= that PC\*(Aqs latest).
 Run `borgport <command> \-\-help` for details.
 .SH VERSION
-v0.4.0
+v0.4.1
 .SH COMMANDS IN DETAIL
 .SS "borgport status"
 .B borgport status [OPTIONS] [PROJECT]
@@ -153,7 +153,7 @@ Project (default: the project of the current folder)
 Version: #12, latest (default), or a PC name
 .TP
 \fIPATHS\fR
-Only these files/folders (relative to the project folder)
+Only these files/folders (relative to the current folder)
 .TP
 \fB\-\-to\fR \fIDIR\fR
 Put the version into another folder instead (side by side, nothing remembered)

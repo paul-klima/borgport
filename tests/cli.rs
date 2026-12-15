@@ -1306,3 +1306,50 @@ fn shell_install_adds_one_line_and_uninstall_removes_it() {
     assert_eq!(read(&rc), "PS1='$ '\n");
     assert!(!cfg.join("activate.sh").exists());
 }
+
+/// What the shell completion offers for `words` (the last one is being typed).
+fn complete_words(cwd: &Path, words: &[&str]) -> Vec<String> {
+    let o = Command::new(BIN)
+        .arg("--")
+        .args(words)
+        .current_dir(cwd)
+        .env("COMPLETE", "bash")
+        .env("_CLAP_COMPLETE_INDEX", (words.len() - 1).to_string())
+        .env("_CLAP_IFS", "\n")
+        .env_remove("BORGPORT_ROOT")
+        .output()
+        .unwrap();
+    out(&o).lines().map(|l| l.trim_end().to_string()).collect()
+}
+
+#[test]
+fn every_path_argument_completes_folders() {
+    let t = tempfile::tempdir().unwrap();
+    fs::create_dir_all(t.path().join("Sprunggelenk Juni 2026/sub")).unwrap();
+    fs::write(t.path().join("Sprunggelenk Juni 2026/a.txt"), "x").unwrap();
+    let want = vec!["Sprunggelenk Juni 2026/".to_string()];
+    for words in [
+        &["bp", "project", "add", "x", "Spr"][..],
+        &["bp", "project", "move", "x", "Spr"],
+        &["bp", "get", "--to", "Spr"],
+        &["bp", "get", "--path", "Spr"],
+        &["bp", "setup", "Spr"],
+        &["bp", "stick", "clone", "Spr"],
+        // after `--` (the engine would otherwise complete project/version)
+        &["bp", "get", "--", "Spr"],
+        &["bp", "get", "x", "--", "Spr"],
+        &["bp", "diff", "--", "Spr"],
+        &["bp", "diff", "x", "#1", "--", "Spr"],
+    ] {
+        assert_eq!(complete_words(t.path(), words), want, "{words:?}");
+    }
+    let inside = complete_words(t.path(), &["bp", "get", "--", "Sprunggelenk Juni 2026/"]);
+    assert_eq!(
+        inside,
+        [
+            "Sprunggelenk Juni 2026/a.txt",
+            "Sprunggelenk Juni 2026/sub/"
+        ]
+    );
+    assert!(complete_words(t.path(), &["bp", "get", "x", "la"]).contains(&"latest".to_string()));
+}

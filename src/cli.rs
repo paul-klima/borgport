@@ -1,8 +1,9 @@
 //! Command-line surface.
 
 use clap::{Args, Parser, Subcommand, ValueHint};
-use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
+use clap_complete::engine::{ArgValueCandidates, ArgValueCompleter, CompletionCandidate};
 use clap_complete::Shell;
+use std::ffi::OsStr;
 
 /// Project names for shell completion (best effort, no vault needed).
 fn project_candidates() -> Vec<CompletionCandidate> {
@@ -32,6 +33,78 @@ fn machine_candidates() -> Vec<CompletionCandidate> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// While completing: is there a `--` before the word being completed? (The
+/// completion engine keeps filling the earlier positionals after `--`, so
+/// the project/version completers hand over to path completion then.)
+fn after_dashes() -> bool {
+    let index: usize = std::env::var("_CLAP_COMPLETE_INDEX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    // argv: borgport -- <bin> <words…>
+    let words: Vec<String> = std::env::args().skip_while(|a| a != "--").skip(1).collect();
+    words.iter().take(index).skip(1).any(|w| w == "--")
+}
+
+/// Files and folders matching `current` (relative to the current folder).
+fn path_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
+    let cur = current.to_string_lossy();
+    let (dir_part, prefix) = match cur.rfind('/') {
+        Some(i) => (&cur[..=i], &cur[i + 1..]),
+        None => ("", &cur[..]),
+    };
+    let dir = if dir_part.is_empty() {
+        std::path::PathBuf::from(".")
+    } else {
+        crate::fsutil::expand_tilde(dir_part)
+    };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut v: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            if !name.starts_with(prefix) || (name.starts_with('.') && !prefix.starts_with('.')) {
+                return None;
+            }
+            let slash = if e.path().is_dir() { "/" } else { "" };
+            Some(format!("{dir_part}{name}{slash}"))
+        })
+        .collect();
+    v.sort();
+    v.into_iter().map(CompletionCandidate::new).collect()
+}
+
+fn starting_with(c: Vec<CompletionCandidate>, current: &OsStr) -> Vec<CompletionCandidate> {
+    let cur = current.to_string_lossy();
+    c.into_iter()
+        .filter(|x| x.get_value().to_string_lossy().starts_with(cur.as_ref()))
+        .collect()
+}
+
+/// A project — or a path, after `--`.
+fn project_or_path(current: &OsStr) -> Vec<CompletionCandidate> {
+    if after_dashes() {
+        return path_candidates(current);
+    }
+    starting_with(project_candidates(), current)
+}
+
+/// A version (`latest`, `here`, a PC name; numbers are in the encrypted
+/// log) — or a path, after `--`.
+fn version_or_path(current: &OsStr) -> Vec<CompletionCandidate> {
+    if after_dashes() {
+        return path_candidates(current);
+    }
+    let mut c = vec![
+        CompletionCandidate::new("latest").help(Some("the newest version".into())),
+        CompletionCandidate::new("here").help(Some("this folder (diff)".into())),
+    ];
+    c.extend(machine_candidates());
+    starting_with(c, current)
 }
 
 const AFTER_HELP: &str = "\
@@ -102,11 +175,12 @@ pub enum Command {
     #[command(visible_alias = "pull", alias = "restore")]
     Get {
         /// Project (default: the project of the current folder).
-        #[arg(add = ArgValueCandidates::new(project_candidates))]
+        #[arg(add = ArgValueCompleter::new(project_or_path))]
         project: Option<String>,
         /// Version: #12, latest (default), or a PC name.
+        #[arg(add = ArgValueCompleter::new(version_or_path))]
         version: Option<String>,
-        /// Only these files/folders (relative to the project folder).
+        /// Only these files/folders (relative to the current folder).
         #[arg(last = true, value_hint = ValueHint::AnyPath)]
         paths: Vec<String>,
         /// Put the version into another folder instead (side by side, nothing remembered).
@@ -179,11 +253,13 @@ Show what changed — like `git diff`:
 Versions: #N, N, latest, a PC name, or `here` (this folder).")]
     Diff {
         /// Project (default: the project of the current folder).
-        #[arg(add = ArgValueCandidates::new(project_candidates))]
+        #[arg(add = ArgValueCompleter::new(project_or_path))]
         project: Option<String>,
         /// Old side (default: latest).
+        #[arg(add = ArgValueCompleter::new(version_or_path))]
         from: Option<String>,
         /// New side (default: here = this folder).
+        #[arg(add = ArgValueCompleter::new(version_or_path))]
         to: Option<String>,
         /// Only these files/folders.
         #[arg(last = true, value_hint = ValueHint::AnyPath)]
@@ -212,6 +288,7 @@ copy is deleted afterwards. Nothing ever lands on this PC's disk.
         #[arg(add = ArgValueCandidates::new(project_candidates))]
         project: Option<String>,
         /// Version: #12, latest (default), or a PC name.
+        #[arg(add = ArgValueCompleter::new(version_or_path))]
         version: Option<String>,
         /// Every version, each in its own folder.
         #[arg(long, conflicts_with = "version")]
