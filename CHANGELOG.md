@@ -6,6 +6,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-15
+
+### Security
+- serde_json 1.0.157: fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+- RUSTSEC-2026-0620 (curve25519-dalek 4.1.3 via age) is waived: only the
+  AVX-512 backend is affected, which 4.x enables only on nightly builds;
+  borgport builds on stable and x25519 is unaffected.
+
 ## [0.4.2] - 2026-12-15
 
 ### Added
@@ -85,7 +93,8 @@ Initial version: CLI, config, stick root, vault, session, borg integration,
 restore with diff preview, destructive operations behind the master password,
 meta backup, packaging, README and man page.
 
-[Unreleased]: https://github.com/paul-klima/borgport/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/paul-klima/borgport/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/paul-klima/borgport/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/paul-klima/borgport/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/paul-klima/borgport/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/paul-klima/borgport/releases/tag/v0.4.0
