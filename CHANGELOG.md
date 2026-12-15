@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-15
+
 ### Changed
 - age 0.13 and toml 1.2; all other dependencies and GitHub Actions updated.
   The meta store keeps its classic X25519 keys (deprecated by age 0.13 in
@@ -103,7 +105,8 @@ Initial version: CLI, config, stick root, vault, session, borg integration,
 restore with diff preview, destructive operations behind the master password,
 meta backup, packaging, README and man page.
 
-[Unreleased]: https://github.com/paul-klima/borgport/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/paul-klima/borgport/compare/v0.4.4...HEAD
+[0.4.4]: https://github.com/paul-klima/borgport/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/paul-klima/borgport/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/paul-klima/borgport/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/paul-klima/borgport/compare/v0.4.0...v0.4.1

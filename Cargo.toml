@@ -1,6 +1,6 @@
 [package]
 name = "borgport"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2021"
 description = "Portable USB-stick backup manager wrapping BorgBackup"
 authors = ["Paul Klima"]
