@@ -16,12 +16,12 @@ serde = { version = "1", features = ["derive"] }
 toml = "1.2"
 anyhow = "1"
 age = "0.13.0"
-rpassword = "7.5.4"
-serde_json = "1.0.151"
-clap_mangen = "0.3.0"
-blake3 = "1.8.7"
-globset = "0.4.21"
-signal-hook = "0.4.5"
+rpassword = "7.5.5"
+serde_json = "1.0.157"
+clap_mangen = "0.3.4"
+blake3 = "1.8.9"
+globset = "0.4.22"
+signal-hook = "0.4.6"
 rustix = { version = "1.1.6", features = ["fs", "process", "net", "termios"] }
 ciborium = "0.2.2"
 
