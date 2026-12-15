@@ -1,0 +1,50 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build bundle and publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify tag matches Cargo.toml
+        id: v
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          crate="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "$tag" != "$crate" ]; then
+            echo "::error::tag v$tag does not match Cargo.toml version $crate"; exit 1
+          fi
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
+          case "$tag" in *-*) echo "prerelease=true" ;; *) echo "prerelease=false" ;; esac >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools borgbackup
+      - run: cargo test --locked
+      # Portable bundle: static borgport + pinned borg/age/delta/difft.
+      - run: ./scripts/package.sh
+      - name: Collect assets
+        run: |
+          v="${{ steps.v.outputs.version }}"
+          mkdir assets-out
+          mv "borgport-$v-x86_64.tgz" assets-out/
+          cp target/x86_64-unknown-linux-musl/release/borgport "assets-out/borgport-$v-x86_64-linux-musl"
+          cd assets-out && sha256sum * > SHA256SUMS
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/changelog-section.sh "$GITHUB_REF_NAME" > notes.md
+          flags=()
+          [ "${{ steps.v.outputs.prerelease }}" = true ] && flags+=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" assets-out/* --title "borgport $GITHUB_REF_NAME" --notes-file notes.md --verify-tag "${flags[@]}"
