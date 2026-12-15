@@ -19,7 +19,7 @@ jobs:
     name: Build bundle and publish
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Verify tag matches Cargo.toml
         id: v
         run: |
@@ -52,7 +52,7 @@ jobs:
           f="$(find . -maxdepth 1 -name '*.cdx.json' | head -n1)"
           mv "$f" "assets-out/$BIN-${{ steps.v.outputs.version }}.cdx.json"
       - name: Build provenance attestation
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: "assets-out/*"
       - name: Checksums

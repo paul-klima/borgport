@@ -169,6 +169,12 @@ pub struct Journal {
 }
 
 /// Access to one project's meta directory.
+///
+/// The meta store uses classic X25519 age keys, which age 0.13 deprecates in
+/// favour of post-quantum (`age::pq`) keys. They stay for now: existing sticks
+/// store X25519 keys in stick.toml and the vault, and switching needs a
+/// migration (see the CHANGELOG).
+#[allow(deprecated)]
 pub struct Meta {
     dir: PathBuf,
     recipient: x25519::Recipient,
@@ -176,6 +182,7 @@ pub struct Meta {
 }
 
 impl Meta {
+    #[allow(deprecated)] // X25519 meta keys, see `Meta`
     pub fn open(stick: &Path, project: &str, recipient: &str, identity: &str) -> Result<Meta> {
         Ok(Meta {
             dir: stick.join("meta").join(project),
@@ -281,6 +288,7 @@ impl Meta {
 }
 
 /// Generate a new meta key pair: (recipient, identity).
+#[allow(deprecated)] // X25519 meta keys, see `Meta`
 pub fn new_meta_key() -> (String, String) {
     use age::secrecy::ExposeSecret;
     let id = x25519::Identity::generate();
