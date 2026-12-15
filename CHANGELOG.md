@@ -6,6 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-15
+
+### Added
+- Releases ship a CycloneDX SBOM (`*.cdx.json`) and a build provenance
+  attestation for every asset (`gh attestation verify <file> --repo paul-klima/borgport`).
+- `cargo audit` gates CI and runs weekly; Dependabot keeps dependencies and
+  GitHub Actions up to date.
+- `SECURITY.md` with private vulnerability reporting.
+
 ## [0.4.1] - 2026-12-15
 
 ### Fixed
@@ -76,6 +85,7 @@ Initial version: CLI, config, stick root, vault, session, borg integration,
 restore with diff preview, destructive operations behind the master password,
 meta backup, packaging, README and man page.
 
-[Unreleased]: https://github.com/paul-klima/borgport/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/paul-klima/borgport/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/paul-klima/borgport/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/paul-klima/borgport/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/paul-klima/borgport/releases/tag/v0.4.0
