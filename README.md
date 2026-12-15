@@ -48,9 +48,11 @@ Just type **`borgport`** for this overview, on any PC.
    ```
    Re-plug it. Your desktop asks for the LUKS passphrase and mounts it. Then
    `sudo chown "$USER:" /media/$USER/BORGSTICK`.
-2. **Unpack and set up**:
+2. **Download, unpack and set up**: get `borgport-<version>-x86_64.tgz` from the
+   [releases page](https://github.com/paul-klima/borgport/releases/latest)
+   (it bundles borg, age, delta and difftastic), then:
    ```bash
-   tar xzf borgport-0.4.0-x86_64.tgz -C /media/$USER/BORGSTICK
+   tar xzf borgport-*-x86_64.tgz -C /media/$USER/BORGSTICK
    /media/$USER/BORGSTICK/borgport/borgport setup
    ```
    This asks for a **master password** and a name for this PC.
@@ -296,3 +298,13 @@ make package    # borgport-<version>-x86_64.tgz with borg, age, delta, difft bun
 
 [`docs/cache-behaviour.md`](docs/cache-behaviour.md) explains why borg's
 cache lives on the stick (no re-sync when switching PCs).
+
+## Contributing
+
+Branching and releases follow git-flow, see [CONTRIBUTING.md](CONTRIBUTING.md).
+Changes are listed in the [CHANGELOG](CHANGELOG.md).
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.
