@@ -6,6 +6,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- The test suite no longer picks up the developer's own borgport shell
+  (`BORGPORT_ROOT`, agent socket, …) or asks for a password on the terminal:
+  `make ci` from an activated shell now behaves like CI.
+
 ## [0.4.4] - 2026-12-15
 
 ### Changed
