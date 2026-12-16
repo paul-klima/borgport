@@ -573,6 +573,11 @@ pub fn master_from_env() -> Result<Option<String>> {
 
 /// A controlling terminal is available for password prompts.
 pub fn has_tty() -> bool {
+    // The test suite sets this so a developer's terminal never turns a test
+    // into an interactive password prompt.
+    if std::env::var_os("BORGPORT_TEST_NO_TTY").is_some() {
+        return false;
+    }
     std::fs::File::open("/dev/tty").is_ok()
 }
 

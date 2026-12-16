@@ -10,6 +10,25 @@ use std::process::{Command, Output, Stdio};
 const BIN: &str = env!("CARGO_BIN_EXE_borgport");
 const PW: &str = "correct horse";
 
+/// Strip everything a developer's own borgport shell leaks in (BORGPORT_ROOT,
+/// the agent socket, prompt settings, a saved master password) and never
+/// prompt on the controlling terminal: tests behave the same in a terminal
+/// and in CI.
+fn hermetic(c: &mut Command) -> &mut Command {
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("BORGPORT_") {
+            c.env_remove(k);
+        }
+    }
+    c.env("BORGPORT_TEST_NO_TTY", "1")
+}
+
+fn bin() -> Command {
+    let mut c = Command::new(BIN);
+    hermetic(&mut c);
+    c
+}
+
 struct Stick {
     dir: tempfile::TempDir,
     root: PathBuf,
@@ -38,15 +57,13 @@ impl Stick {
     }
 
     fn cmd(&self, machine: &str, args: &[&str], master: Option<&str>) -> Command {
-        let mut c = Command::new(BIN);
+        let mut c = bin();
         c.args(args)
             .env("BORGPORT_SCRYPT_WORKFACTOR", "10")
             .env("XDG_RUNTIME_DIR", self.dir.path().join("run"))
             .env("HOME", self.dir.path())
             .env("BORGPORT_TEST_MACHINE_ID", machine)
             .env("BORGPORT_SETUP_SKIP_CHECKS", "1")
-            .env_remove("BORGPORT_MASTER")
-            .env_remove("BORGPORT_ROOT")
             .stdin(Stdio::null());
         if self.root.exists() {
             c.env("BORGPORT_ROOT", &self.root);
@@ -179,7 +196,7 @@ fn setup_creates_layout_and_refuses_twice() {
 fn dashboard_and_help_without_project() {
     let s = Stick::new();
     assert!(s.ok("A", &[]).contains("No projects yet"));
-    let help = out(&Command::new(BIN).arg("--help").output().unwrap());
+    let help = out(&bin().arg("--help").output().unwrap());
     assert!(help.contains("Everyday use"));
 }
 
@@ -643,7 +660,7 @@ fn undo_explains_itself() {
 
 #[test]
 fn man_page_covers_subcommands() {
-    let o = Command::new(BIN).arg("man").output().unwrap();
+    let o = bin().arg("man").output().unwrap();
     let m = out(&o);
     assert!(
         m.contains(".SS \"borgport get\"") && m.contains("EXIT STATUS"),
@@ -783,7 +800,7 @@ fn eject_while_locked_asks_no_password() {
 fn old_layout_is_refused_clearly() {
     let t = tempfile::tempdir().unwrap();
     fs::write(t.path().join(".borgport-root"), "id = \"x\"\n").unwrap();
-    let o = Command::new(BIN)
+    let o = bin()
         .arg("status")
         .env("BORGPORT_ROOT", t.path())
         .env("XDG_RUNTIME_DIR", t.path())
@@ -795,12 +812,9 @@ fn old_layout_is_refused_clearly() {
 
 #[test]
 fn man_and_completion() {
-    let o = Command::new(BIN).arg("man").output().unwrap();
+    let o = bin().arg("man").output().unwrap();
     assert!(out(&o).starts_with(".ie") || out(&o).contains(".TH"));
-    let o = Command::new(BIN)
-        .args(["completion", "bash"])
-        .output()
-        .unwrap();
+    let o = bin().args(["completion", "bash"]).output().unwrap();
     assert!(out(&o).contains("borgport"));
 }
 
@@ -1284,7 +1298,7 @@ fn shell_install_adds_one_line_and_uninstall_removes_it() {
     assert!(cfg.join("activate.sh").is_file());
     assert!(read(&s.root.join("stick.toml")).contains(read(&cfg.join("sticks")).trim()));
     // the installed copy is in auto mode and finds the stick
-    let o = Command::new("bash")
+    let o = hermetic(&mut Command::new("bash"))
         .arg("-c")
         .arg(format!(
             "source {}; _bp_tick; echo root=$BORGPORT_ROOT",
@@ -1309,7 +1323,7 @@ fn shell_install_adds_one_line_and_uninstall_removes_it() {
 
 /// What the shell completion offers for `words` (the last one is being typed).
 fn complete_words(cwd: &Path, words: &[&str]) -> Vec<String> {
-    let o = Command::new(BIN)
+    let o = bin()
         .arg("--")
         .args(words)
         .current_dir(cwd)
