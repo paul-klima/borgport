@@ -16,7 +16,7 @@ serde = { version = "1", features = ["derive"] }
 toml = "1.2"
 anyhow = "1"
 age = "0.13.0"
-rpassword = "7.5.5"
+rpassword = "8.0.0"
 serde_json = "1.0.157"
 clap_mangen = "0.3.4"
 blake3 = "1.8.9"
